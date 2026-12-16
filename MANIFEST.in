@@ -1,2 +1,3 @@
 include LICENSE
 include mdx2/VERSION
+include CHANGELOG.md
