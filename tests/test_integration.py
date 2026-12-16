@@ -85,36 +85,87 @@ def test_reintegrate_reproducible(sweep, engine):
         np.testing.assert_array_equal(getattr(a, c), getattr(b, c), err_msg=c)
 
 
-def integrate(sweep, engine, name):
+def integrate(sweep, engine, name, max_spread=1.0):
     tmp_path, geom, dat, pk = sweep
     _, fd = make_masks(tmp_path, geom, dat, pk)
     out = str(tmp_path / f"int_{engine}_{name}.nxs")
-    run_integrate(IntParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), max_spread=1.0, outfile=out,
+    run_integrate(IntParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), max_spread=max_spread, outfile=out,
                             engine=engine))  # fmt: skip
     t = loadobj(out, "hkl_table")
-    return pd.DataFrame({c: getattr(t, c) for c in ["h", "k", "l"] + list(t._data_keys)})
+    df = pd.DataFrame({c: getattr(t, c) for c in ["h", "k", "l"] + list(t._data_keys)})
+    return df.sort_values(["h", "k", "l", "n", "iy", "ix"], ignore_index=True)
 
 
-def test_integrate_single_column_identical(tmp_path):
-    """With one chunk column (no module boundaries), the fast engine reproduces the reference exactly."""
-    sweep = write_sweep(tmp_path, chunks=(4, 60, 70))
-    assert len(chunk_columns(loadobj(sweep[2], "image_series"))) == 1
-    a, b = integrate(sweep, "reference", "1col"), integrate(sweep, "fast", "1col")
-    assert list(a.columns) == list(b.columns) and len(a) == len(b) > 0
-    pd.testing.assert_frame_equal(a, b, check_exact=True)
-
-
-def test_integrate_per_module(sweep):
-    """Several chunk columns: observations are kept per module, so there can be more of them; totals conserved."""
-    a, b = integrate(sweep, "reference", "multi"), integrate(sweep, "fast", "multi")
-    assert len(b) >= len(a) > 0
+@pytest.mark.parametrize("chunks", [(4, 60, 70), None])
+def test_integrate_engines_same_totals(tmp_path, chunks):
+    """The engines group pixels into observations differently (fast: per module, max_spread frames from the voxel's
+    first frame; reference: per-chunk partials, as mdx2 <= 1.0.5), but every voxel gets the same counts and pixels."""
+    sweep = write_sweep(tmp_path, chunks=chunks)
+    a, b = integrate(sweep, "reference", "ref"), integrate(sweep, "fast", "fast")
+    assert list(a.columns) == list(b.columns) and len(a) > 0 and len(b) > 0
     for c in ("counts", "pixels"):
-        assert a[c].sum() == b[c].sum(), c
+        pd.testing.assert_series_equal(a.groupby(["h", "k", "l"])[c].sum(), b.groupby(["h", "k", "l"])[c].sum())
     np.testing.assert_allclose(a.seconds.sum(), b.seconds.sum(), rtol=1e-6)
-    # observations of a voxel never straddle a module boundary: per (h, k, l, n), same totals or a split
-    ga = a.groupby(["h", "k", "l"]).counts.sum()
-    gb = b.groupby(["h", "k", "l"]).counts.sum()
-    pd.testing.assert_series_equal(ga, gb)
+
+
+def observations_frame_by_frame(sweep, max_frames):
+    """The observation rule applied directly: bin each frame of each chunk column separately, then per voxel and
+    column start an observation at its first frame, and a new one after max_frames frames or a frame without it."""
+    tmp_path, geom, dat, pk = sweep
+    mi, ims = loadobj(geom, "miller_index"), loadobj(dat, "image_series")
+    mask = masks(sweep)["dynamic"]
+    rows = []
+    for col, slices in enumerate(chunk_columns(ims)):
+        for f in range(ims.data.shape[0]):
+            tab = bin_chunk(ims, (slice(f, f + 1), slices[0][1], slices[0][2]), mi, mask, (2, 2, 2))
+            if tab is not None:
+                d = tab.to_frame().reset_index()
+                rows.append(d.assign(col=col, frame=f))
+    df = pd.concat(rows, ignore_index=True).sort_values(["col", "h", "k", "l", "frame"], ignore_index=True)
+    obs, prev_key, start, prev_f = [], None, None, None
+    for key, f in zip(zip(df.col, df.h, df.k, df.l), df.frame):
+        if key != prev_key or f != prev_f + 1 or f - start >= max_frames:
+            obs.append(len(obs))
+            start = f
+        else:
+            obs.append(obs[-1])
+        prev_key, prev_f = key, f
+    df["obs"] = obs
+    g = df.groupby("obs").agg(col=("col", "first"), h=("h", "first"), k=("k", "first"), l=("l", "first"),
+                              start=("frame", "first"), pixels=("pixels", "sum"), phi=("phi", "sum"),
+                              iy=("iy", "sum"), ix=("ix", "sum"), counts=("counts", "sum"),
+                              seconds=("seconds", "sum"), frames=("frame", "size"))  # fmt: skip
+    for c in ("phi", "iy", "ix"):
+        g[c] = g[c] / g["pixels"]
+    g["n"] = g.groupby(["col", "h", "k", "l"]).cumcount().astype(float)
+    return g.sort_values(["h", "k", "l", "n", "iy", "ix"], ignore_index=True)
+
+
+@pytest.mark.parametrize("max_spread", [0.5, 2.0, 100.0])  # 1, 4 and all frames (0.5 degree frames)
+def test_observations_match_frame_by_frame(tmp_path, max_spread):
+    """The fast engine's observations equal the rule applied frame by frame, with several chunk columns."""
+    sweep = write_sweep(tmp_path, chunks=(3, 30, 35))
+    fast = integrate(sweep, "fast", "obs", max_spread=max_spread)
+    ref = observations_frame_by_frame(sweep, max_frames=round(max_spread / 0.5))
+    assert len(fast) == len(ref) > 0
+    for c in ("h", "k", "l", "n", "pixels", "counts"):
+        np.testing.assert_array_equal(fast[c], ref[c].astype(fast[c].dtype), err_msg=c)
+    for c in ("phi", "iy", "ix", "seconds"):
+        np.testing.assert_allclose(fast[c], ref[c], rtol=1e-6, err_msg=c)
+    assert ref.frames.max() <= round(max_spread / 0.5)
+    if max_spread == 2.0:  # both cases occur: transits kept whole, and transits split at max_spread
+        assert (ref.frames < 4).any() and (ref.frames == 4).any()
+        assert ref.duplicated(["h", "k", "l"]).any()
+
+
+def test_observations_independent_of_chunk_depth(tmp_path):
+    """Observations continue across chunk boundaries: the output does not depend on the chunk depth along phi."""
+    outs = []
+    for i, chunks in enumerate([(16, 30, 35), (4, 30, 35), (3, 30, 35), (1, 30, 35)]):
+        (tmp_path / str(i)).mkdir()
+        outs.append(integrate(write_sweep(tmp_path / str(i), chunks=chunks), "fast", f"depth{i}", max_spread=2.0))
+    for o in outs[1:]:
+        pd.testing.assert_frame_equal(o, outs[0], check_exact=True)
 
 
 def test_bin_chunk_with_region(sweep):

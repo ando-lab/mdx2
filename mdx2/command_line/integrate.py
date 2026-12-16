@@ -15,7 +15,7 @@ from mdx2 import profiling
 from mdx2.command_line import log_parallel_backend, make_argument_parser, with_logging, with_parsing
 from mdx2.data import HKLTable
 from mdx2.geometry import load_mask
-from mdx2.integration import MillerIndexRegion, bin_chunk, chunk_columns, log_timers
+from mdx2.integration import MillerIndexRegion, chunk_columns, log_timers, observe_column
 from mdx2.io import (
     loadobj,
     saveobj,
@@ -31,15 +31,19 @@ class Parameters:
     data: str = field(positional=True)  # NeXus data file containing image_series
     mask: Optional[str] = None  # NeXus data file containing mask
     subdivide: Tuple[int, int, int] = (1, 1, 1)  # subdivisions of the Miller index grid
-    max_spread: float = 1.0  # maximum angular spread (degrees) for binning partial observations
+    max_spread: Optional[float] = None
+    """largest angular width (degrees) of one observation; default 2. A voxel's observation starts at the first frame
+    the voxel appears in and ends after round(max_spread / oscillation) frames (at least 1), or earlier if the voxel
+    is absent from a frame; its next appearance starts a new observation. Independent of the chunking. With
+    --engine reference: the mdx2 <= 1.0.5 grouping of per-chunk partials instead (default 1)"""
     nproc: int = 1  # number of parallel processes (or 1 for sequential, -1 for all CPUs, -N for all but N+1)
     outfile: str = "integrated.nxs"  # name of the output NeXus file
     logfile: str = "mdx2.integrate.log"  # name of the log file
     engine: str = "fast"
     """"fast" (default): one task per column of chunks along phi (a detector module with the default chunking),
-    compiled per-chunk binning, partial observations grouped (max_spread) within the module, so observations never
-    combine pixels from different modules; "reference": mdx2 <= 1.0.5 (one task per chunk, grouping over the whole
-    detector; kept for one release)"""
+    compiled binning, observations (max_spread) within the module, so they never combine pixels from different
+    modules; "reference": mdx2 <= 1.0.5 (one task per chunk, partials grouped over the whole detector; kept for one
+    release)"""
     profile: bool = False  # log time per step, summed over the workers (fast engine)
 
     def __post_init__(self):
@@ -47,7 +51,7 @@ class Parameters:
         for i, div in enumerate(self.subdivide):
             if div <= 0:
                 raise ValueError(f"subdivide[{i}] must be > 0, got {div}")
-        if self.max_spread <= 0:
+        if self.max_spread is not None and self.max_spread <= 0:
             raise ValueError(f"max_spread must be > 0, got {self.max_spread}")
         if self.engine not in ("fast", "reference"):
             raise ValueError(f"Unknown engine {self.engine!r} (use 'fast' or 'reference')")
@@ -81,18 +85,24 @@ def to_output_table(df, ndiv):
     return hkl_table
 
 
-def integrate_column(image_series, slices, miller_index, mask, ndiv, max_degrees):
-    """Fast-engine task: bin every chunk of one column (one detector module), group within the column.
-    Returns (output table or None, number of partial rows, seconds per step)."""
+def integrate_column(image_series, slices, miller_index, mask, ndiv, max_frames):
+    """Fast-engine task: the observations of one column of chunks (one detector module), see observe_column.
+    Returns (output table or None, seconds per step). n numbers a voxel's observations in the column (0, 1, ...)."""
     timer = {}
-    tabs = [bin_chunk(image_series, sl, miller_index, mask, ndiv, timer=timer) for sl in slices]
-    tabs = [t for t in tabs if t is not None]
-    if not tabs:
-        return None, 0, timer
+    df = observe_column(image_series, slices, miller_index, mask, ndiv, max_frames, timer=timer)
+    if df is None:
+        return None, timer
     t0 = time.perf_counter()
-    out = to_output_table(group_partials(tabs, max_degrees), ndiv)
+    nd = np.asarray(ndiv, dtype=float)
+    df["n"] = df.groupby(["H", "K", "L"], sort=False).cumcount().astype(np.float64)
+    for c, x, d in zip("hkl", "HKL", nd):
+        df[c] = df[x] / d
+    for c in ("phi", "iy", "ix"):
+        df[c] = df[c] / df["pixels"]
+    df = df.drop(columns=["H", "K", "L", "start"]).set_index(["h", "k", "l", "n"])
+    out = to_output_table(df[["pixels", "phi", "iy", "ix", "counts", "seconds"]], ndiv)
     timer["group"] = time.perf_counter() - t0
-    return out, sum(len(t) for t in tabs), timer
+    return out, timer
 
 
 def run_integrate(params):
@@ -102,7 +112,6 @@ def run_integrate(params):
     outfile = params.outfile
     nproc = params.nproc
     ndiv = params.subdivide
-    max_degrees = params.max_spread
     maskfile = params.mask
 
     P = profiling.PROFILER = profiling.Profiler(params.profile)
@@ -144,7 +153,7 @@ def run_integrate(params):
                 "integrate."
             )
         t0 = clock()
-        df = group_partials(T, max_degrees)
+        df = group_partials(T, 1.0 if params.max_spread is None else params.max_spread)
         voxels_before = np.sum([len(t) for t in T])
         P.add("group (parent)", clock() - t0)
     else:
@@ -155,10 +164,15 @@ def run_integrate(params):
         )  # fmt: skip
         if nproc > len(columns) or (nproc < 0 and available_cpus() > len(columns)):
             logger.info("At most {} processes are used (one per chunk column)", len(columns))
+        spread = 2.0 if params.max_spread is None else params.max_spread
+        osc = float(np.median(np.abs(np.diff(np.asarray(IS.phi, dtype=float))))) if len(IS.phi) > 1 else spread
+        max_frames = max(1, int(round(spread / osc)))
+        logger.info("Observations at most {} frames ({:g} degrees; max_spread {:g})", max_frames, max_frames * osc,
+                    spread)  # fmt: skip
         t0 = time.perf_counter()
 
         def intcolumn(slices, region):
-            return integrate_column(IS, slices, region, mask, ndiv, max_degrees)
+            return integrate_column(IS, slices, region, mask, ndiv, max_frames)
 
         with Parallel(n_jobs=nproc, verbose=10) as parallel:
             log_parallel_backend(parallel)
@@ -173,17 +187,17 @@ def run_integrate(params):
                 "integrate."
             )
         P.add("tasks", wall)
-        log_timers([r[2] for r in results], wall, params.profile)
+        log_timers([r[1] for r in results], wall, params.profile)
         t0 = clock()
         hkl_table = HKLTable.concatenate(frames)  # tables already in output form
-        voxels_before = sum(r[1] for r in results)
         P.add("concatenate", clock() - t0)
+        logger.info("{} observations", len(hkl_table))
 
     if params.engine == "reference":
         t0 = clock()
         hkl_table = to_output_table(df, ndiv)
         P.add("to table", clock() - t0)
-    logger.info("Binned from {} to {} voxels", voxels_before, len(hkl_table))
+        logger.info("Binned from {} to {} voxels", voxels_before, len(hkl_table))
 
     t0 = clock()
     logger.info("Saving integrated data to {}...", outfile)
