@@ -147,14 +147,13 @@ def test_integrate_same_table(sweep):
         np.testing.assert_array_equal(getattr(a, c), getattr(b, c), err_msg=c)
 
 
-@pytest.mark.parametrize("output", ["counts", "intensity"])
-def test_reintegrate_same_table(sweep, output):
+def test_reintegrate_same_table(sweep):
     tmp_path, geom, dat, pk = sweep
     fs, fd = make_masks(tmp_path, geom, dat, pk)
     tabs = []
     for f in (fs, fd):
         out = str(tmp_path / f"reint_{len(tabs)}.nxs")
-        run_reintegrate(ReintParams(geom=geom, data=dat, mask=f, subdivide=(2, 2, 2), output=output, outfile=out))
+        run_reintegrate(ReintParams(geom=geom, data=dat, mask=f, subdivide=(2, 2, 2), outfile=out))
         tabs.append(loadobj(out, "hkl_table"))
     a, b = tabs
     assert len(a) == len(b) > 0

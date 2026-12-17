@@ -13,7 +13,7 @@ from simple_parsing import field  # pip install simple-parsing
 from mdx2 import profiling
 from mdx2.command_line import make_argument_parser, with_logging, with_parsing
 from mdx2.data import HKLTable
-from mdx2.io import loadobj, saveobj
+from mdx2.io import copy_objects, loadobj, saveobj
 from mdx2.parallel import set_threads
 from mdx2.scaling import BatchModelRefiner, ScaledData
 from mdx2.scaling_io import log_slivers, poisson_columns
@@ -49,13 +49,14 @@ class Parameters:
     statistics: str = "poisson"
     """"poisson" (default; needs the counts written by mdx2.correct >= 2.0): each group is the count sum of its
     observations, I = sum(counts - background - E offset) / sum(E) with E = scale x exposure, sigma = sqrt(max(sum
-    counts, sum(background + E offset))) / sum(E) (no counts: the error of the background); outliers are whole voxels
-    (all observations of one voxel, summed), compared in count space. "gaussian"
+    counts, sum(background + E offset))) / sum(E) (no counts: the error of the background); outliers are whole
+    transits (a voxel's observations with the same symmetry operator, batch and direction through the Ewald sphere,
+    summed), compared in count space; the output also has the sums (counts, background_counts, exposure). "gaussian"
     (mdx2 <= 1.0.5): inverse-variance weighted mean of the observations, outliers are single observations"""
     coverage_min: float = 0.2
-    """Poisson only: mask voxels (one transit: op, batch and direction through the Ewald sphere) whose observations
-    together sample less than this fraction of a voxel's reciprocal-space volume: slivers clipped by a module gap or
-    the detector edge, or grazed near the rotation axis. 0: keep all"""
+    """Poisson only: mask transits (a voxel's observations with the same op, batch and direction through the Ewald
+    sphere) that together sample less than this fraction of a voxel's reciprocal-space volume: slivers clipped by a
+    module gap or the detector edge, or grazed near the rotation axis. 0: keep all"""
 
     def __post_init__(self):
         """Validate inter-parameter dependencies and outlier parameter"""
@@ -117,7 +118,7 @@ def run_merge(params):
             **(poisson_columns(hkl, params.coverage_min) if poisson else {}),
         )
     if poisson:
-        logger.info("Poisson statistics (count sums; outliers are whole voxels): {} voxels", S.nvoxels)
+        logger.info("Poisson statistics (count sums; outliers are whole transits): {} transits", S.nvoxels)
         log_slivers(logger, S, params.coverage_min)
     set_threads(params.nproc)
     MR = BatchModelRefiner(S)
@@ -165,7 +166,7 @@ def run_merge(params):
                 if poisson:
                     nhigh, nlow = o["nhigh"], o["nlow"]
                     logger.info(
-                        "Removed {} observations in {} outlier voxels (|leave-one-out residual| >{} sigma; {} high, "
+                        "Removed {} observations in {} outlier transits (|leave-one-out residual| >{} sigma; {} high, "
                         "{} low; {} round(s))",
                         nout, o["high"] + o["low"], params.outlier, o["high"], o["low"], o["rounds"],
                     )  # fmt: skip
@@ -185,22 +186,29 @@ def run_merge(params):
     cols = dict(
         intensity=Im.astype(np.float32),
         intensity_error=sigmam.astype(np.float32),
-        count=counts.astype(np.int32),
+        n_observations=counts.astype(np.int32),  # observations merged (after the sliver cut and outlier rejection)
     )
     if poisson:
         with P.step("voxel_stats"):
             nvox, chi2 = S.voxel_stats(Im)
             _, chi2_all = S.voxel_stats(extra["intensity_all"], mask=mask_all)
         cols.update(
-            n_voxels=nvox.astype(np.int32),  # voxels merged (each the sum of its observations)
-            n_high=np.asarray(nhigh, dtype=np.int32),  # outlier voxels above / below the others
+            n_transits=nvox.astype(np.int32),  # transits merged (each the sum of its observations)
+            n_high=np.asarray(nhigh, dtype=np.int32),  # outlier transits above / below the others
             n_low=np.asarray(nlow, dtype=np.int32),
             intensity_all=extra["intensity_all"].astype(np.float32),  # before outlier rejection
             intensity_error_all=extra["intensity_error_all"].astype(np.float32),
-            chi2_all=chi2_all.astype(np.float32),  # reduced chi-squared of the voxels, before / after rejection
+            chi2_all=chi2_all.astype(np.float32),  # reduced chi-squared of the transits, before / after rejection
             chi2=chi2.astype(np.float32),
-            n_slivers=S.n_slivers.astype(np.int32),  # voxels masked by the sliver cut (coverage < coverage_min)
-            coverage=S.coverage_sum().astype(np.float32),  # summed coverage of the merged voxels (voxel volumes)
+            n_slivers=S.n_slivers.astype(np.int32),  # transits masked by the sliver cut (coverage < coverage_min)
+            coverage=S.coverage_sum().astype(np.float32),  # summed coverage of the merged observations (voxel volumes)
+        )
+        # sums over the merged observations: intensity = (counts - background_counts) / exposure
+        sum_c, sum_k, sum_e = S.count_sums()
+        cols.update(
+            counts=sum_c.astype(np.float32),
+            background_counts=sum_k.astype(np.float32),
+            exposure=sum_e.astype(np.float32),
         )
 
     split = params.split
@@ -231,15 +239,23 @@ def run_merge(params):
                 Imj, sigmamj, countsj = S.merge(mask=S.mask | ~g)
                 cols[f"group_{j}_intensity"] = Imj.astype(np.float32)
                 cols[f"group_{j}_intensity_error"] = sigmamj.astype(np.float32)
-                cols[f"group_{j}_count"] = countsj.astype(np.int32)
+                cols[f"group_{j}_n_observations"] = countsj.astype(np.int32)
 
     # create the output table object
-    hkl_table = HKLTable(h, k, l, ndiv=hkl.ndiv, **cols)
+    hkl_table = HKLTable(h.astype(np.float32), k.astype(np.float32), l.astype(np.float32), ndiv=hkl.ndiv, **cols)
     logger.info("Unique reflections in merged output: {}", len(hkl_table))
 
     logger.info("Saving merged data to {}...", params.outfile)
     with P.step("save"):
-        saveobj(hkl_table, params.outfile, name="hkl_table", append=False)
+        saveobj(hkl_table, params.outfile, name="hkl_table", append=False, kind="merged")
+        # crystal and symmetry, so the file can be read on its own: from --geometry, else the first input that has
+        # them (inputs not checked for consistency; for several crystals, the first crystal's orientation)
+        copied = copy_objects(params.outfile, [params.geometry, *params.hkl])
+        if len(copied) < 2:
+            logger.info(
+                "No {} found in the inputs; not copied",
+                " or ".join(n for n in ("crystal", "symmetry") if n not in copied),
+            )
     P.summary()
     logger.info("Merge completed successfully")
 

@@ -12,10 +12,11 @@ def bragg_partials(hkl, cutoff):
 
 
 def poisson_columns(hkl, coverage_min=0.0):
-    """Counts, background counts, exposure and a voxel label for Poisson statistics. A voxel is one transit: op,
-    batch, and the direction through the Ewald sphere (sign of zeta), so the two crossings of a voxel in a rotation
-    are separate voxels. Coverage of each observation (rs_volume x prod(ndiv), in voxel volumes) for the sliver cut
-    (voxels with summed coverage below coverage_min are masked; 0: none)."""
+    """Counts, background counts, exposure and a transit label for Poisson statistics (ScaledData's `voxel`
+    argument): a transit is a voxel's observations with the same op, batch, and direction through the Ewald sphere
+    (sign of zeta), so the two crossings of a voxel in a rotation are separate transits. Coverage of each
+    observation (rs_volume x prod(ndiv), in voxel volumes) for the sliver cut (transits with summed coverage below
+    coverage_min are masked; 0: none)."""
     missing = [c for c in ("counts", "background_counts", "exposure", "zeta", "rs_volume") if c not in hkl.__dict__]
     if missing:
         raise ValueError(
@@ -36,6 +37,6 @@ def log_slivers(logger, S, coverage_min):
     """Log the sliver cut of a Poisson ScaledData."""
     if coverage_min > 0 and S.poisson:
         logger.info(
-            f"Masked {S.sliver_voxels} sliver voxels ({S.sliver_observations} observations; coverage < {coverage_min} "
-            "voxel volumes)"
+            f"Masked {S.sliver_voxels} sliver transits ({S.sliver_observations} observations; coverage < "
+            f"{coverage_min} voxel volumes)"
         )

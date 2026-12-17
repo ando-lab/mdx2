@@ -17,6 +17,7 @@ from mdx2.data import HKLTable
 from mdx2.geometry import load_mask
 from mdx2.integration import MillerIndexRegion, chunk_columns, log_timers, observe_column
 from mdx2.io import (
+    copy_objects,
     loadobj,
     saveobj,
 )
@@ -82,6 +83,7 @@ def to_output_table(df, ndiv):
         setattr(hkl_table, c, getattr(hkl_table, c).astype(np.float32))
     hkl_table.counts = hkl_table.counts.astype(np.int32)
     hkl_table.pixels = hkl_table.pixels.astype(np.int32)
+    hkl_table.n = hkl_table.n.astype(np.int32)
     return hkl_table
 
 
@@ -94,7 +96,7 @@ def integrate_column(image_series, slices, miller_index, mask, ndiv, max_frames)
         return None, timer
     t0 = time.perf_counter()
     nd = np.asarray(ndiv, dtype=float)
-    df["n"] = df.groupby(["H", "K", "L"], sort=False).cumcount().astype(np.float64)
+    df["n"] = df.groupby(["H", "K", "L"], sort=False).cumcount().astype(np.int32)
     for c, x, d in zip("hkl", "HKL", nd):
         df[c] = df[x] / d
     for c in ("phi", "iy", "ix"):
@@ -201,7 +203,8 @@ def run_integrate(params):
 
     t0 = clock()
     logger.info("Saving integrated data to {}...", outfile)
-    saveobj(hkl_table, outfile, name="hkl_table", append=False)
+    saveobj(hkl_table, outfile, name="hkl_table", append=False, kind="integrated")
+    copy_objects(outfile, [params.geom])  # crystal and symmetry, so the file can be read on its own
     P.add("save", clock() - t0)
     P.summary()
     logger.info("Integration completed successfully")

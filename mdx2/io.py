@@ -9,6 +9,7 @@ from nexusformat.nexus import nxload as nexus_nxload
 from nexusformat.nexus.tree import NX_CONFIG
 
 import mdx2
+from mdx2 import schema
 
 # FUNCTIONS FOR LOADING AND SAVING MDX2 CLASSES TO NEXUS FILES
 
@@ -114,21 +115,60 @@ def loadobj(filename, objectname):
     return Class.from_nexus(nxs)
 
 
-def saveobj(obj, filename, name=None, append=False, mode="w"):
-    # simple wrapper to save mdx2 objects as nxs files
+def saveobj(obj, filename, name=None, append=False, mode="w", kind=None):
+    """Save an mdx2 object to a NeXus file (in /entry, under `name`). With `kind` (see mdx2.schema), the object is
+    first checked against it (ValueError if it does not match), and the kind is recorded with the object. Every object
+    group records its `format_version` (1 unless the object's to_nexus sets one)."""
     if not hasattr(obj, "to_nexus"):
         raise TypeError(f"{type(obj).__name__} does not support Nexus serialization (missing to_nexus method)")
+    if kind is not None:
+        schema.validate(obj, kind)
     nxsobj = obj.to_nexus()
     if name is not None:
         nxsobj.rename(name)
     nxsobj.attrs["mdx2_module"] = type(obj).__module__
     nxsobj.attrs["mdx2_class"] = type(obj).__name__
+    if "format_version" not in nxsobj.attrs:
+        nxsobj.attrs["format_version"] = schema.FORMAT_VERSION
+    if kind is not None:
+        nxsobj.attrs["kind"] = kind
     if append:
         root = nxload(filename, "r+")
         root["entry/" + nxsobj.nxname] = nxsobj
     else:
         nxsave(nxsobj, filename, mode=mode)
     return nxsobj
+
+
+def has_object(filename, objectname):
+    """Whether the file has an mdx2 object `objectname` in /entry."""
+    try:
+        with h5py.File(filename, "r") as f:
+            obj = f.get("/entry/" + objectname)
+            return obj is not None and "mdx2_class" in obj.attrs
+    except OSError:
+        return False
+
+
+def copy_objects(outfile, sources, names=("crystal", "symmetry")):
+    """Append the objects `names` to outfile, each taken from the first of `sources` (file names; None entries are
+    skipped) that has it. Used to carry crystal and symmetry into every file with an HKLTable, so it can be
+    interpreted on its own. Inputs are not checked for consistency. Returns the names copied."""
+    copied = []
+    for name in names:
+        for src in sources:
+            if src is not None and has_object(src, name):
+                saveobj(loadobj(src, name), outfile, name=name, append=True)
+                copied.append(name)
+                break
+    return copied
+
+
+def object_kind(filename, objectname):
+    """The kind recorded with an object (see mdx2.schema), or None (no kind recorded, e.g. files from mdx2 < 2.0)."""
+    with h5py.File(filename, "r") as f:
+        kind = f["/entry/" + objectname].attrs.get("kind")
+    return kind.decode() if isinstance(kind, bytes) else kind
 
 
 class NexusFileIndex:

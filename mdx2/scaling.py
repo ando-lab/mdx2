@@ -716,6 +716,20 @@ class ScaledData:
         mask = self.mask if mask is None else mask
         return np.bincount(self._ih[~mask], self._coverage[~mask], minlength=self._ihmax + 1)
 
+    def count_sums(self, mask=None):
+        """Per group, over the observations not masked (by `mask`, default self.mask): sum of counts, sum of the
+        counts expected without signal (background + E offset) and sum of E = scale x exposure, as in the count-sum
+        merge (intensity = (counts - background) / E). None without Poisson columns."""
+        if not self.poisson:
+            return None
+        mask = self.mask if mask is None else mask
+        use = ~mask
+        ih = self._ih[use]
+        E = self.scale[use] * self._expo[use].astype(np.float64)
+        K = self._bkg[use].astype(np.float64) + E * self.offset[use]
+        G = self._ihmax + 1
+        return tuple(np.bincount(ih, w, minlength=G) for w in (self._C[use].astype(np.float64), K, E))
+
     def _voxels(self, label):
         """Voxels: observations with the same group and label, numbered group by group. Observations ordered by voxel
         (vorder) with each voxel's start (vstart), and each group's first voxel (gvstart)."""

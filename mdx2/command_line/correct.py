@@ -15,7 +15,7 @@ from simple_parsing import field  # pip install simple-parsing
 from mdx2 import profiling
 from mdx2.command_line import make_argument_parser, with_logging, with_parsing
 from mdx2.integration import log_timers
-from mdx2.io import loadobj, saveobj
+from mdx2.io import copy_objects, loadobj, saveobj
 from mdx2.utils import _fraction
 
 
@@ -30,7 +30,6 @@ class Parameters:
     efficiency: bool = True  # apply efficiency correction
     polarization: bool = True  # apply polarization correction
     lorentz: bool = False  # apply Lorentz correction
-    p1: bool = False  # map Miller indices to asymmetric unit for P1 (Friedel symmetry only)
     nproc: int = 1  # ignored (mdx2.correct runs in one process; see nthreads)
     nthreads: int = 4  # threads (row blocks in parallel); each adds ~0.15 GB of temporaries (1 M-row blocks)
     engine: str = field(default="fast", choices=["fast", "reference"])
@@ -58,11 +57,7 @@ def correct_block(T, sl, ctx, out):
     H = np.round(h * ndiv[0]).astype(int)
     K = np.round(k * ndiv[1]).astype(int)
     L = np.round(l * ndiv[2]).astype(int)
-    if ctx["symmetry"] is None:
-        op = (L < 0).astype(int)
-        L = np.abs(L)
-    else:
-        H, K, L, op = ctx["symmetry"].to_asu(H, K, L)
+    H, K, L, op = ctx["symmetry"].to_asu(H, K, L)
     out["h"][sl] = H / ndiv[0]
     out["k"][sl] = K / ndiv[1]
     out["l"][sl] = L / ndiv[2]
@@ -129,11 +124,7 @@ def run_correct(params):
     Corrections = loadobj(params.geom, "corrections")
     require_zeta(Corrections)
     Crystal = loadobj(params.geom, "crystal")
-    if params.p1:
-        logger.info("Using P1 symmetry only (ignoring space group)")
-        Symmetry = None
-    else:
-        Symmetry = loadobj(params.geom, "symmetry")
+    Symmetry = loadobj(params.geom, "symmetry")
     Bkg = loadobj(params.background, "binned_image_series") if params.background is not None else None
     P.add("load", clock() - t0)
 
@@ -154,7 +145,8 @@ def run_correct(params):
 
     n = len(T)
     out = {c: np.empty(n, dtype=np.float32) for c in ("s", "h", "k", "l", "rs_volume", "intensity", "intensity_error")}
-    out.update({c: np.empty(n, dtype=np.float32) for c in ("counts", "background_counts", "exposure", "zeta")})
+    out.update({c: np.empty(n, dtype=np.float32) for c in ("background_counts", "exposure", "zeta")})
+    out["counts"] = np.empty(n, dtype=np.int32)
     out.update({c: np.empty(n, dtype=np.float32) for c in ("ix", "iy", "phi")})
     out.update({c: np.empty(n, dtype=np.int32) for c in ("op", "n")})
     blocks = [slice(i, min(i + BLOCK_ROWS, n)) for i in range(0, n, BLOCK_ROWS)]
@@ -187,7 +179,8 @@ def run_correct(params):
     T.zeta = zeta
     logger.info("Reflections processed: {}", len(T))
     logger.info("Saving corrected data to {}...", params.outfile)
-    saveobj(T, params.outfile, name="hkl_table", append=False)
+    saveobj(T, params.outfile, name="hkl_table", append=False, kind="corrected")
+    copy_objects(params.outfile, [params.geom])  # crystal and symmetry, so the file can be read on its own
     P.add("save", clock() - t0)
     P.summary()
     logger.info("Corrections completed successfully")
@@ -199,7 +192,6 @@ def run_correct_reference(params):
     geom = params.geom
     background = params.background
     outfile = params.outfile
-    p1 = params.p1
     attenuation = params.attenuation
     efficiency = params.efficiency
     polarization = params.polarization
@@ -217,11 +209,7 @@ def run_correct_reference(params):
     require_zeta(Corrections)
     Crystal = loadobj(geom, "crystal")
 
-    if p1:
-        logger.info("Using P1 symmetry only (ignoring space group)")
-        Symmetry = None
-    else:
-        Symmetry = loadobj(geom, "symmetry")
+    Symmetry = loadobj(geom, "symmetry")
 
     UB = Crystal.ub_matrix
 
@@ -299,14 +287,15 @@ def run_correct_reference(params):
     T.rs_volume = T.rs_volume.astype(np.float32)
     T.n = T.n.astype(np.int32)
     T.op = T.op.astype(np.int32)
-    T.counts = counts.astype(np.float32)
+    T.counts = counts.astype(np.int32)
     T.background_counts = background_counts.astype(np.float32)
     T.exposure = exposure.astype(np.float32)
     T.zeta = Cinterp["zeta"].astype(np.float32)
 
     logger.info("Reflections processed: {}", len(T))
     logger.info("Saving corrected data to {}...", outfile)
-    saveobj(T, outfile, name="hkl_table", append=False)
+    saveobj(T, outfile, name="hkl_table", append=False, kind="corrected")
+    copy_objects(outfile, [geom])  # crystal and symmetry, so the file can be read on its own
     logger.info("Corrections completed successfully")
 
 

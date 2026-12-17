@@ -12,11 +12,12 @@ from nexusformat.nexus import nxload
 import mdx2.command_line.merge as merge_cli
 from mdx2.command_line.merge import Parameters, run_merge
 from mdx2.data import HKLTable
-from mdx2.io import loadobj, saveobj
+from mdx2.io import has_object, loadobj, object_kind, saveobj
 from mdx2.scaling import BatchModelRefiner, ScaledData
 from mdx2.scaling_reference import BatchModelRefiner as RefBatchModelRefiner
 from mdx2.scaling_reference import ScaledData as RefScaledData
 
+from .test_peak_mask import symmetry
 from .test_scaling_engines import synthetic
 
 NAMES = ("scaling", "absorption", "offset", "detector")
@@ -87,7 +88,7 @@ def reference_merge(params):
     if params.outlier is not None:
         MR.data.mask_outliers(Im, params.outlier)
         Im, sigmam, counts = MR.data.merge()
-    cols = dict(intensity=Im.filled(np.nan), intensity_error=sigmam.filled(np.nan), count=counts)
+    cols = dict(intensity=Im.filled(np.nan), intensity_error=sigmam.filled(np.nan), n_observations=counts)
     if params.split is not None:
         # float64: 1.0.5 used float32 weights, whose dataset-wide cumulative sum misassigns ~4% of observations
         w = (1 / MR.data.sigma**2).filled(0).astype(np.float64) if params.split == "weightedRandomHalf" else None
@@ -99,7 +100,7 @@ def reference_merge(params):
             Imj, sigmamj, countsj = G.merge()
             cols[f"group_{j}_intensity"] = Imj.filled(np.nan)
             cols[f"group_{j}_intensity_error"] = sigmamj.filled(np.nan)
-            cols[f"group_{j}_count"] = countsj
+            cols[f"group_{j}_n_observations"] = countsj
     return (h, k, l), cols
 
 
@@ -150,19 +151,19 @@ def test_merge_matches_reference(tmp_path, opts, nthreads):
     run_merge(params)
     out = loadobj(params.outfile, "hkl_table")
     for a, b in zip((out.h, out.k, out.l), (h, k, l)):
-        np.testing.assert_array_equal(a, b)
+        np.testing.assert_array_equal(a, np.asarray(b, dtype=np.float32))  # merged tables: float32 (mdx2 2.0)
     assert set(out._data_keys) == set(ref)
     # The weighted split compares cumulative weights with half the group total. mdx2 <= 1.0.5 kept scale factors
     # in float32, so near-ties can fall the other way (here ~1 group in 2000, margin ~1e-7); unweighted: exact.
     same = np.ones(len(h), dtype=bool)
-    if "group_0_count" in ref:
-        same = ref["group_0_count"] == out.group_0_count
+    if "group_0_n_observations" in ref:
+        same = ref["group_0_n_observations"] == out.group_0_n_observations
         assert (~same).sum() <= (0.002 * len(h) if opts.get("split") == "weightedRandomHalf" else 0)
     for key, ref_col in ref.items():
         got, want = getattr(out, key), ref_col
         if key.startswith("group_"):
             got, want = got[same], want[same]
-        if key.endswith("count"):
+        if key.endswith("n_observations"):
             np.testing.assert_array_equal(got, want, err_msg=key)
         else:
             np.testing.assert_allclose(got, want.astype(np.float32), rtol=1e-6, equal_nan=True, err_msg=key)
@@ -176,5 +177,19 @@ def test_merge_two_sided_outliers(tmp_path, monkeypatch):
         monkeypatch.setattr(merge_cli, "MAX_OUTLIER_ROUNDS", cap)
         out = str(tmp_path / f"merged_{cap}.nxs")
         run_merge(Parameters(hkl=hkl_files, scale=scale_files, outfile=out, outlier=3.0, statistics="gaussian"))
-        counts[cap] = loadobj(out, "hkl_table").count.sum()
+        counts[cap] = loadobj(out, "hkl_table").n_observations.sum()
     assert counts[100] < counts[1]  # more rounds, more outliers removed
+
+
+def test_merge_carries_crystal_and_symmetry(tmp_path):
+    """From the first input file that has them (not checked for consistency); nothing if none has them."""
+    hkl_files, scale_files = write_inputs(tmp_path)
+    out = str(tmp_path / "none.nxs")
+    run_merge(Parameters(hkl=hkl_files, scale=scale_files, outfile=out, statistics="gaussian"))
+    assert not has_object(out, "crystal") and not has_object(out, "symmetry")
+    saveobj(symmetry(), hkl_files[1], name="symmetry", append=True)
+    out = str(tmp_path / "merged.nxs")
+    run_merge(Parameters(hkl=hkl_files, scale=scale_files, outfile=out, statistics="gaussian"))
+    assert has_object(out, "symmetry") and not has_object(out, "crystal")
+    assert loadobj(out, "symmetry").space_group_number == 197
+    assert object_kind(out, "hkl_table") == "merged"
