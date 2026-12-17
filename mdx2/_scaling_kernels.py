@@ -205,24 +205,6 @@ def k_merge(gstart, order, mask, I, sigma, scale, offset, Im, sigm, counts):
             sigm[h] = np.nan
 
 
-@nb.njit(parallel=True, cache=True, error_model="numpy")
-def k_outliers(mask, I, sigma, ih, Im, scale, offset, nsigma, nchunk):
-    """mdx2: resid = (scale (Im + offset) - I)/sigma > nsigma (one-sided); masks them, returns the count."""
-    n = mask.size
-    cnt = np.zeros((nchunk, PAD), np.int64)
-    for c in nb.prange(nchunk):
-        cnt_c = 0
-        for i in range(n * c // nchunk, n * (c + 1) // nchunk):
-            if mask[i]:
-                continue
-            r = (scale[i] * (Im[ih[i]] + offset[i]) - np.float64(I[i])) / np.float64(sigma[i])
-            if r > nsigma:
-                mask[i] = True
-                cnt_c += 1
-        cnt[c, 0] = cnt_c
-    return cnt[:, 0].sum()
-
-
 @nb.njit(parallel=True, cache=True)
 def k_split_half(gstart, order, jitter, w, flips, out):
     """mdx2.merge weighted random half split, per group: members ordered by jitter; with cumulative weight

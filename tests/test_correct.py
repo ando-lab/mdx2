@@ -1,5 +1,5 @@
-"""mdx2.correct: the fast engine (row blocks in threads, compiled asymmetric-unit mapping) writes the same table as
-the reference engine; Symmetry.to_asu matches to_asu_reference."""
+"""mdx2.correct (row blocks in threads, compiled asymmetric-unit mapping) writes the same table as the mdx2 <= 1.0.5
+code (tests/reference); Symmetry.to_asu matches mdx2 <= 1.0.5."""
 
 import numpy as np
 import pytest
@@ -11,6 +11,8 @@ from mdx2.command_line.integrate import run_integrate
 from mdx2.geometry import Corrections, GridData, Symmetry
 from mdx2.io import has_object, loadobj, saveobj
 
+from .reference import asu as reference_asu
+from .reference import correct as reference
 from .test_peak_mask import make_masks, write_sweep
 
 
@@ -32,19 +34,16 @@ def integrated(tmp_path_factory):
 
 @pytest.mark.parametrize("background", [True, False])
 @pytest.mark.parametrize("lorentz", [False, True])
-@pytest.mark.parametrize("nthreads", [1, 3])
-def test_engines_identical(integrated, monkeypatch, background, lorentz, nthreads):
+@pytest.mark.parametrize("nproc", [1, 3])
+def test_engines_identical(integrated, monkeypatch, background, lorentz, nproc):
     tmp_path, geom, hkl, bg = integrated
     monkeypatch.setattr(correct_cmd, "BLOCK_ROWS", 97)  # many small blocks
     tables = {}
     for engine in ("reference", "fast"):
-        out = str(tmp_path / f"corrected_{engine}_{background}_{lorentz}_{nthreads}.nxs")
-        run_correct(
-            Parameters(
-                geom=geom, hkl=hkl, background=bg if background else None, lorentz=lorentz,
-                engine=engine, nthreads=nthreads, outfile=out,
-            )
-        )  # fmt: skip
+        out = str(tmp_path / f"corrected_{engine}_{background}_{lorentz}_{nproc}.nxs")
+        run = reference.run_correct if engine == "reference" else run_correct
+        run(Parameters(geom=geom, hkl=hkl, background=bg if background else None, lorentz=lorentz, nproc=nproc,
+                       outfile=out))  # fmt: skip
         tables[engine] = loadobj(out, "hkl_table")
     a, b = tables["reference"], tables["fast"]
     assert list(a.__dict__) == list(b.__dict__)
@@ -83,9 +82,8 @@ def test_zeta_column_and_old_geometry(integrated):
     old = str(tmp_path / "old_geometry.nxs")
     saveobj(Corrections(corr.iy, corr.ix, **kw), old, name="corrections", append=False)
     assert loadobj(old, "corrections").zeta is None
-    for engine in ("fast", "reference"):
-        with pytest.raises(ValueError, match="rerun mdx2.import_geometry"):
-            run_correct(Parameters(geom=old, hkl=hkl, outfile=str(tmp_path / "x.nxs"), engine=engine))
+    with pytest.raises(ValueError, match="rerun mdx2.import_geometry"):
+        run_correct(Parameters(geom=old, hkl=hkl, outfile=str(tmp_path / "x.nxs")))
 
 
 def test_to_asu_matches_reference():
@@ -100,18 +98,17 @@ def test_to_asu_matches_reference():
     for s in (sym, mmm):
         for shape in [(5,), (1000,), (30, 40)]:
             H, K, L = (rng.integers(-20, 21, int(np.prod(shape))).reshape(shape) for _ in range(3))
-            new, ref = s.to_asu(H, K, L, block=333), s.to_asu_reference(H, K, L)
+            new, ref = s.to_asu(H, K, L, block=333), reference_asu.to_asu(s, H, K, L)
             for x, y in zip(new, ref):
                 assert x.dtype == y.dtype and x.shape == y.shape
                 np.testing.assert_array_equal(x, y)
 
 
-@pytest.mark.parametrize("engine", ["fast", "reference"])
-def test_crystal_and_symmetry_carried(integrated, engine):
+def test_crystal_and_symmetry_carried(integrated):
     """integrate and correct copy crystal and symmetry from the geometry file."""
     tmp_path, geom, hkl, bg = integrated
     assert has_object(hkl, "crystal") and has_object(hkl, "symmetry")
-    out = str(tmp_path / f"carry_{engine}.nxs")
-    run_correct(Parameters(geom=geom, hkl=hkl, outfile=out, engine=engine))
+    out = str(tmp_path / "carry.nxs")
+    run_correct(Parameters(geom=geom, hkl=hkl, outfile=out))
     assert has_object(out, "crystal") and has_object(out, "symmetry")
     np.testing.assert_array_equal(loadobj(out, "crystal").unit_cell, loadobj(geom, "crystal").unit_cell)

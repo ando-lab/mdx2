@@ -1,4 +1,4 @@
-"""mdx2.merge (compiled kernels, mdx2.scaling) must reproduce the merge of mdx2 <= 1.0.5 (mdx2.scaling_reference).
+"""mdx2.merge (compiled kernels, mdx2.scaling) must reproduce the merge of mdx2 <= 1.0.5 (tests/reference/scaling.py).
 
 Synthetic two-batch data and scaling models with random control points, written to NeXus files; the oracle below is
 the previous run_merge (reference classes, vectorized weighted random split).
@@ -14,9 +14,9 @@ from mdx2.command_line.merge import Parameters, run_merge
 from mdx2.data import HKLTable
 from mdx2.io import has_object, loadobj, object_kind, saveobj
 from mdx2.scaling import BatchModelRefiner, ScaledData
-from mdx2.scaling_reference import BatchModelRefiner as RefBatchModelRefiner
-from mdx2.scaling_reference import ScaledData as RefScaledData
 
+from .reference.scaling import BatchModelRefiner as RefBatchModelRefiner
+from .reference.scaling import ScaledData as RefScaledData
 from .test_peak_mask import symmetry
 from .test_scaling_engines import synthetic
 
@@ -85,11 +85,8 @@ def reference_merge(params):
                 getattr(refiner, name).model = loadobj(fn, f"{name}_model")
     MR.apply()
     Im, sigmam, counts = MR.data.merge()
-    if params.outlier is not None:
-        MR.data.mask_outliers(Im, params.outlier)
-        Im, sigmam, counts = MR.data.merge()
     cols = dict(intensity=Im.filled(np.nan), intensity_error=sigmam.filled(np.nan), n_observations=counts)
-    if params.split is not None:
+    if params.split != "none":
         # float64: 1.0.5 used float32 weights, whose dataset-wide cumulative sum misassigns ~4% of observations
         w = (1 / MR.data.sigma**2).filled(0).astype(np.float64) if params.split == "weightedRandomHalf" else None
         w = np.ones(len(index_map)) if w is None else w
@@ -126,9 +123,9 @@ def _wrs(index_map, w):
 @pytest.mark.parametrize(
     "opts",
     [
-        dict(),
-        dict(outlier=3.0, split="weightedRandomHalf"),
-        dict(outlier=2.0, split="randomHalf", offset=False, detector=False),
+        dict(split="none"),
+        dict(split="weightedRandomHalf"),
+        dict(split="randomHalf", offset=False, detector=False),
     ],
 )
 @pytest.mark.parametrize("nthreads", [1, None])
@@ -141,7 +138,7 @@ def test_merge_matches_reference(tmp_path, opts, nthreads):
         scale=scale_files,
         outfile=outfile,
         nproc=nthreads or -1,
-        outlier_method="legacy",
+        outlier=0,  # mdx2 2.0 rejects outliers differently (two-sided): tests/test_outliers.py
         statistics="gaussian",
         **opts,
     )
@@ -193,3 +190,18 @@ def test_merge_carries_crystal_and_symmetry(tmp_path):
     assert has_object(out, "symmetry") and not has_object(out, "crystal")
     assert loadobj(out, "symmetry").space_group_number == 197
     assert object_kind(out, "hkl_table") == "merged"
+
+
+def test_merge_defaults_split_and_outliers(tmp_path):
+    """Defaults (2.0): random half-datasets and outlier rejection at 5 sigma; --split none and --outlier 0 turn them
+    off."""
+    hkl_files, scale_files = write_inputs(tmp_path)
+    out = str(tmp_path / "default.nxs")
+    run_merge(Parameters(hkl=hkl_files, scale=scale_files, outfile=out, statistics="gaussian"))
+    t = loadobj(out, "hkl_table")
+    assert {"group_0_intensity", "group_1_intensity", "group_0_n_observations"} <= set(t._data_keys)
+    off = str(tmp_path / "off.nxs")
+    run_merge(Parameters(hkl=hkl_files, scale=scale_files, outfile=off, statistics="gaussian", split="none", outlier=0))
+    u = loadobj(off, "hkl_table")
+    assert not any(c.startswith("group_") for c in u._data_keys)
+    assert u.n_observations.sum() > t.n_observations.sum()  # nothing rejected

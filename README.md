@@ -41,7 +41,7 @@ mamba install jupyterlab dials xia2 nexpy
 
 `mdx2.scale` runs its passes over the data on multiple threads (numba). Typical memory: about 150 bytes per observation (17 GB for 112M observations).
 
-- Threads: `--nproc N` (default: all available CPUs). On shared machines, choose fewer.
+- CPU cores: every command takes `--nproc N`, use at most N cores (default -1: all available CPUs, respecting the affinity mask and container quotas). On shared machines, choose fewer.
 - Threading layer: mdx2 uses numba's `workqueue` layer. Set `NUMBA_THREADING_LAYER` to override; numba's OpenMP layer gave wrong results on some multi-core Linux nodes, and mdx2 stops with an error if a parallel pass miscounts observations.
 - Transparent huge pages: on Linux machines where huge pages are allocated with direct compaction (`/sys/kernel/mm/transparent_hugepage/defrag` set to `madvise`) and most memory is page cache, large numpy allocations can stall. If loading and grouping are unexpectedly slow (see `--profile`), try `NUMPY_MADVISE_HUGEPAGE=0`; on one shared node this made the run 2x faster. Where plenty of memory is free, huge pages help, so leave it on.
 - To check a new machine: `pytest tests/test_scaling_engines.py`, and on real data `MDX2_TEST_HKL=corrected.nxs pytest -s tests/test_scaling_real_data.py`.

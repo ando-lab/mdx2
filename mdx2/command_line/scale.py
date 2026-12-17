@@ -33,7 +33,7 @@ class ScalingModelParameters:
 class OffsetModelParameters:
     """Options to control refinement of the offset model"""
 
-    enable: bool = False  # include smooth offset vs. resolution and phi
+    enable: bool = True  # include smooth offset vs. resolution and phi
     alpha_x: float = 1.0  # smoothness vs. s (resolution), multiplies the regularization parameter
     alpha_y: float = 1.0  # smoothness vs. phi, multiplies the regularization parameter
     alpha_min: float = 0.001  # deviation from offset.min, multiplies the regularization parameter
@@ -49,7 +49,7 @@ class OffsetModelParameters:
 class DetectorModelParameters:
     """Options to control refinement of the detector model"""
 
-    enable: bool = False  # include smooth scale vs. detector xy position
+    enable: bool = True  # include smooth scale vs. detector xy position
     alpha: float = 1.0  # smoothness vs. xy position: multiplies the regularization parameter
     nx: int = 200  # number of grid control points in the x direction
     ny: int = 200  # number of grid control points in the y direction
@@ -62,7 +62,7 @@ class DetectorModelParameters:
 class AbsorptionModelParameters:
     """Options to control refinement of the absorption model"""
 
-    enable: bool = False  # include smooth scale vs. detector xy position and phi
+    enable: bool = True  # include smooth scale vs. detector xy position and phi
     alpha_xy: float = 10.0  # smoothness vs. xy position: multiplies the regularization parameter
     alpha_z: float = 1.0  # smoothness vs. phi: multiplies the regularization parameter
     nx: int = 20  # number of grid control points in the x direction
@@ -85,25 +85,16 @@ class Parameters:
     outfile: Optional[List[str]] = field(default=None, nargs="*")
     """name of the output NeXus file(s). If omitted, will attempt a sensible name such as scales.nxs"""
     logfile: str = "mdx2.scale.log"  # name of the log file
-    nproc: int = -1
-    """threads: -1 = all available CPUs (respecting the affinity mask and container CPU quota), N = N threads,
-    -N = all available CPUs but N-1 (the reference engine is single-threaded)"""
-    engine: str = "fast"
-    """scaling engine: "fast" (default; compiled multi-threaded mdx2.scaling) or "reference" (the slower
-    implementation of mdx2 <= 1.0.5, mdx2.scaling_reference; same algorithm, kept for one release)"""
-    outlier_method: str = "two_sided"
-    """outlier rejection after each stage: "two_sided" (default; per symmetry-equivalent group, the observation with
-    the largest leave-one-out residual if beyond the cutoff, both observations of a disagreeing pair) or "legacy"
-    (mdx2 <= 1.0.5: observations below the merged value only; always used by the reference engine)"""
+    nproc: int = -1  # use at most N CPU cores (-1: all available): threads in one process
     profile: bool = False  # log a summary of wall time and memory per step (load, apply, merge, fit, ...)
     profile_file: Optional[str] = None  # write wall time and memory per step to this file (JSON lines)
     mca2020: bool = False
-    """shortcut for --scaling.enable True --offset.enable True --detector.enable True --absorption.enable True"""
+    """deprecated (2.0): all four models are refined by default; turn one off with e.g. --detector.enable False.
+    Removed in 2.1"""
     statistics: str = "poisson"
     """"poisson" (default; needs the counts written by mdx2.correct >= 2.0: merging sums counts, fits weight
     observations by their predicted counts, and two-sided outlier rejection compares whole transits, each transit's
-    observations summed) or "gaussian" (mdx2 <= 1.0.5: inverse-variance weights from the observed errors; always used
-    by the reference engine)"""
+    observations summed) or "gaussian" (mdx2 <= 1.0.5: inverse-variance weights from the observed errors)"""
     partiality_cutoff: float = 0.8
     """leave Bragg-centred observations (integer h, k, l) out of the fits if the reciprocal-space volume they sample
     (rs_volume) is less than this fraction of a voxel's volume: partial observations of a Bragg peak's halo, mainly
@@ -115,24 +106,17 @@ class Parameters:
 
     def __post_init__(self):
         """Validate and process parameters after initialization"""
-        # Apply mca2020 shortcut to enable all models
         if self.mca2020:
-            self.scaling.enable = True
-            self.detector.enable = True
-            self.absorption.enable = True
-            self.offset.enable = True
+            logger.warning(
+                "--mca2020 is deprecated and has no effect: all four models are refined by default since mdx2 2.0 "
+                "(turn one off with e.g. --detector.enable False). It will be removed in mdx2 2.1"
+            )
 
         # Check for duplicate input files
         # Note: Same filename in different directories is valid (e.g., /path1/data.nxs, /path2/data.nxs)
         # But truly duplicate paths are not allowed (e.g., data.nxs, data.nxs)
-        if self.engine not in ("fast", "reference"):
-            raise ValueError(f"Unknown engine {self.engine!r} (use 'fast' or 'reference')")
-        if self.outlier_method not in ("two_sided", "legacy"):
-            raise ValueError(f"Unknown outlier_method {self.outlier_method!r} (use 'two_sided' or 'legacy')")
         if self.statistics not in ("poisson", "gaussian"):
             raise ValueError(f"Unknown statistics {self.statistics!r} (use 'poisson' or 'gaussian')")
-        if self.statistics == "poisson" and self.outlier_method == "legacy" and self.engine == "fast":
-            raise ValueError("outlier_method 'legacy' needs --statistics gaussian")
         if self.coverage_min < 0:
             raise ValueError(f"coverage_min must be >= 0, got {self.coverage_min}")
         if self.partiality_cutoff < 0:
@@ -182,32 +166,22 @@ def generate_default_outfiles(infiles):
     return None
 
 
-def mask_outliers(MR, outlier, method="legacy"):
-    """Mask outliers"""
+def mask_outliers(MR, outlier):
+    """Mask outliers (two-sided, ScaledData.mask_outliers)"""
     logger.info("    Applying scale factors...")
     MR.apply()
-    if method == "legacy":
-        logger.info("    Merging...")
-        Im, _sigmam, _counts = MR.data.merge()
-        nout = MR.data.mask_outliers(Im, outlier, method="legacy")
-        logger.info("    Removed {} outliers (>{} sigma)", nout, outlier)
+    nout = MR.data.mask_outliers(outlier)
+    o = MR.data.last_outliers
+    if o.get("unit") == "voxels":
+        logger.info(
+            "    Removed {} observations in {} outlier transits (|leave-one-out residual| >{} sigma; {} high, {} low)",
+            nout, o["high"] + o["low"], outlier, o["high"], o["low"],
+        )  # fmt: skip
     else:
-        nout = MR.data.mask_outliers(None, outlier, method=method)
-        o = MR.data.last_outliers
-        if o.get("unit") == "voxels":
-            logger.info(
-                "    Removed {} observations in {} outlier transits (|leave-one-out residual| >{} sigma; {} high, "
-                "{} low)",
-                nout, o["high"] + o["low"], outlier, o["high"], o["low"],
-            )  # fmt: skip
-        else:
-            logger.info(
-                "    Removed {} outliers (|leave-one-out residual| >{} sigma; {} high, {} low)",
-                nout,
-                outlier,
-                o["high"],
-                o["low"],
-            )
+        logger.info(
+            "    Removed {} outliers (|leave-one-out residual| >{} sigma; {} high, {} low)",
+            nout, outlier, o["high"], o["low"],
+        )  # fmt: skip
 
 
 def refine_offset_model(MR, offset_params):
@@ -314,7 +288,7 @@ def refine_absorption_model(MR, absorption_params):
         old_x2 = x2
 
 
-def load_data_for_scaling(*hkl_files, engine="fast", statistics="gaussian", partiality_cutoff=0.0, coverage_min=0.0):
+def load_data_for_scaling(*hkl_files, statistics="gaussian", partiality_cutoff=0.0, coverage_min=0.0):
     """Load hkl tables (one batch per file), group symmetry-equivalent observations, mask singletons."""
     P = profiling.PROFILER
     tabs = []
@@ -333,21 +307,18 @@ def load_data_for_scaling(*hkl_files, engine="fast", statistics="gaussian", part
     with P.step("group"):
         _, index_map, _ = hkl.unique()
 
-    if engine == "reference":
-        from mdx2.scaling_reference import ScaledData  # noqa: PLC0415 (only for the reference engine)
-    else:
-        from mdx2.scaling import ScaledData  # noqa: PLC0415 (imports numba)
+    from mdx2.scaling import ScaledData  # noqa: PLC0415 (imports numba)
+
     extra = {}
-    if engine != "reference":
-        if statistics == "poisson":
-            extra.update(poisson_columns(hkl, coverage_min))
-        partial = bragg_partials(hkl, partiality_cutoff)
-        if partial.any():
-            extra["fit_exclude"] = partial
-            logger.info(
-                "Leaving {} partial Bragg-centred observations out of the fits (rs_volume < {} x voxel volume)",
-                int(partial.sum()), partiality_cutoff,
-            )  # fmt: skip
+    if statistics == "poisson":
+        extra.update(poisson_columns(hkl, coverage_min))
+    partial = bragg_partials(hkl, partiality_cutoff)
+    if partial.any():
+        extra["fit_exclude"] = partial
+        logger.info(
+            "Leaving {} partial Bragg-centred observations out of the fits (rs_volume < {} x voxel volume)",
+            int(partial.sum()), partiality_cutoff,
+        )  # fmt: skip
     with P.step("init_data"):
         S = ScaledData(
             hkl.intensity,
@@ -360,7 +331,7 @@ def load_data_for_scaling(*hkl_files, engine="fast", statistics="gaussian", part
             batch=hkl.batch,
             **extra,
         )
-    if engine != "reference" and statistics == "poisson":
+    if statistics == "poisson":
         logger.info("Poisson statistics: {} transits", S.nvoxels)
         log_slivers(logger, S, coverage_min)
 
@@ -379,25 +350,17 @@ def run_scale(params):
 
     S = load_data_for_scaling(
         *params.hkl,
-        engine=params.engine,
         statistics=params.statistics,
         partiality_cutoff=params.partiality_cutoff,
         coverage_min=params.coverage_min,
     )
 
-    if params.engine == "reference":
-        from mdx2.scaling_reference import BatchModelRefiner  # noqa: PLC0415
+    from mdx2.parallel import set_threads  # noqa: PLC0415
+    from mdx2.scaling import BatchModelRefiner  # noqa: PLC0415
 
-        logger.info("Reference engine (single-threaded, Gaussian statistics, legacy outlier rejection, no partiality "
-                    "cutoff)")  # fmt: skip
-    else:
-        from mdx2.parallel import set_threads  # noqa: PLC0415
-        from mdx2.scaling import BatchModelRefiner  # noqa: PLC0415
-
-        set_threads(params.nproc)  # threads start after loading and grouping (plain numpy), before the first kernel
+    set_threads(params.nproc)  # threads start after loading and grouping (plain numpy), before the first kernel
     MR = BatchModelRefiner(S)
     _instrument(MR, P)
-    outlier_method = "legacy" if params.engine == "reference" else params.outlier_method
 
     if params.scaling.enable:
         MR.add_scaling_models(
@@ -426,31 +389,31 @@ def run_scale(params):
         logger.info("Optimizing scale vs. phi (b)...")
         P.stage = "b"
         refine_scaling_model(MR, params.scaling)
-        mask_outliers(MR, params.scaling.outlier, outlier_method)
+        mask_outliers(MR, params.scaling.outlier)
 
     if params.scaling.enable and params.offset.enable:
         logger.info("Optimizing scaling and offset models together (b,c)...")
         P.stage = "b,c"
         refine_scaling_and_offset_model(MR, params.scaling, params.offset)
-        mask_outliers(MR, params.offset.outlier, outlier_method)
+        mask_outliers(MR, params.offset.outlier)
 
     if params.offset.enable:
         logger.info("Optimizing offset vs. phi and resolution (c)...")
         P.stage = "c"
         refine_offset_model(MR, params.offset)
-        mask_outliers(MR, params.offset.outlier, outlier_method)
+        mask_outliers(MR, params.offset.outlier)
 
     if params.detector.enable:
         logger.info("Optimizing scale vs. detector position (d)...")
         P.stage = "d"
         refine_detector_model(MR, params.detector)
-        mask_outliers(MR, params.detector.outlier, outlier_method)
+        mask_outliers(MR, params.detector.outlier)
 
     if params.absorption.enable:
         logger.info("Optimizing scale vs. detector position and phi (a)...")
         P.stage = "a"
         refine_absorption_model(MR, params.absorption)
-        mask_outliers(MR, params.absorption.outlier, outlier_method)
+        mask_outliers(MR, params.absorption.outlier)
 
     logger.info("Refinement completed")
 

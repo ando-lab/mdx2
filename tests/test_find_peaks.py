@@ -1,5 +1,5 @@
-"""mdx2.find_peaks: the fast engine (chunk-column tasks, compiled threshold) gives the same peaks, in the same order,
-and the same peak model as the reference engine; MillerIndex.interpolate is unchanged by computing per component."""
+"""mdx2.find_peaks (chunk-column tasks, compiled threshold) gives the same peaks, in the same order, and the same peak
+model as the mdx2 <= 1.0.5 code (tests/reference); MillerIndex.interpolate is unchanged by computing per component."""
 
 import numpy as np
 import pytest
@@ -9,6 +9,7 @@ from mdx2.command_line.find_peaks import Parameters, run_find_peaks
 from mdx2.geometry import GridData
 from mdx2.io import loadobj
 
+from .reference import find_peaks as reference
 from .test_peak_mask import write_sweep
 
 
@@ -20,7 +21,8 @@ def sweep(tmp_path):
 def run(sweep, engine, threshold, nproc):
     tmp_path, geom, dat, _ = sweep
     out = str(tmp_path / f"peaks_{engine}_{threshold}_{nproc}.nxs")
-    run_find_peaks(Parameters(geom=geom, data=dat, count_threshold=threshold, outfile=out, engine=engine, nproc=nproc))
+    fn = reference.run_find_peaks if engine == "reference" else run_find_peaks
+    fn(Parameters(geom=geom, data=dat, count_threshold=threshold, outfile=out, nproc=nproc))
     return {name: loadobj(out, name) for name in ("peaks", "outliers", "peak_model")}
 
 

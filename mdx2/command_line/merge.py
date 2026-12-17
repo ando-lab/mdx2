@@ -25,13 +25,13 @@ class Parameters:
 
     hkl: List[str] = field(positional=True, nargs="+")  # NeXus file(s) containing hkl_table
     scale: List[str] = field(nargs="+")  # NeXus file(s) with scaling models
-    outlier: Optional[float] = None  # optional standard error cutoff for outlier rejection
-    outlier_method: str = "two_sided"
-    """"two_sided" (default; per symmetry-equivalent group, the observation with the largest leave-one-out residual,
-    repeated until none is beyond the cutoff; both observations of a disagreeing pair) or "legacy" (mdx2 <= 1.0.5:
-    observations below the merged value only, one pass)"""
-    split: Optional[str] = field(default=None, choices=["randomHalf", "weightedRandomHalf", "Friedel"])
-    """also merge data into separate columns based on splitting criteria"""
+    outlier: float = 5.0
+    """outlier rejection cutoff, in standard errors (0: no outlier rejection). Per symmetry-equivalent group, the
+    observation with the largest leave-one-out residual, repeated until none is beyond the cutoff; both observations
+    of a disagreeing pair"""
+    split: str = field(default="randomHalf", choices=["randomHalf", "weightedRandomHalf", "Friedel", "none"])
+    """also merge the data into separate columns (group_<j>_...) by a splitting criterion: random half-datasets
+    (default; for CC1/2), weighted random halves, Friedel mates, or none"""
     geometry: Optional[str] = (
         None  # NeXus file containing the Laue group symmetry operators, required for --split Friedel
     )
@@ -41,9 +41,7 @@ class Parameters:
     offset: bool = field(default=True, negative_prefix="--no-")  # apply offset model if present
     absorption: bool = field(default=True, negative_prefix="--no-")  # apply absorption model if present
     detector: bool = field(default=True, negative_prefix="--no-")  # apply detector model if present
-    nproc: int = -1
-    """threads: -1 = all available CPUs (respecting the affinity mask and container CPU quota), N = N threads,
-    -N = all available CPUs but N-1"""
+    nproc: int = -1  # use at most N CPU cores (-1: all available): threads in one process
     profile: bool = False  # log a summary of wall time and memory per step (load, group, apply, merge, ...)
     profile_file: Optional[str] = None  # write wall time and memory per step to this file (JSON lines)
     statistics: str = "poisson"
@@ -62,16 +60,16 @@ class Parameters:
         """Validate inter-parameter dependencies and outlier parameter"""
         if self.split == "Friedel" and self.geometry is None:
             raise ValueError("--geometry argument is required for symmetry-based splitting")
-        if self.outlier_method not in ("two_sided", "legacy"):
-            raise ValueError(f"Unknown outlier_method {self.outlier_method!r} (use 'two_sided' or 'legacy')")
         if self.statistics not in ("poisson", "gaussian"):
             raise ValueError(f"Unknown statistics {self.statistics!r} (use 'poisson' or 'gaussian')")
-        if self.statistics == "poisson" and self.outlier_method == "legacy":
-            raise ValueError("outlier_method 'legacy' needs --statistics gaussian")
         if self.coverage_min < 0:
             raise ValueError(f"coverage_min must be >= 0, got {self.coverage_min}")
-        if self.outlier is not None and self.outlier <= 0:
-            raise ValueError(f"outlier must be > 0, got {self.outlier}")
+        if self.outlier is None:  # Python callers of mdx2 < 2.0
+            self.outlier = 0.0
+        if self.outlier < 0:
+            raise ValueError(f"outlier must be >= 0 (0: no outlier rejection), got {self.outlier}")
+        if self.split is None:
+            self.split = "none"
         if len(self.scale) != len(self.hkl):
             raise ValueError(
                 f"Number of scale files ({len(self.scale)}) must match number of HKL inputs ({len(self.hkl)})"
@@ -145,40 +143,36 @@ def run_merge(params):
         extra.update(intensity_all=Im, intensity_error_all=sigmam)
         nhigh, nlow = np.zeros(G, np.int64), np.zeros(G, np.int64)
 
-    if params.outlier is not None:
-        with P.step("mask_outliers", method=params.outlier_method):
-            if params.outlier_method == "legacy":
-                nout = S.mask_outliers(Im, params.outlier, method="legacy")
-                logger.info("Removed {} outliers (>{} sigma)", nout, params.outlier)
+    if params.outlier > 0:
+        with P.step("mask_outliers"):
+            # rounds repeat within each group (one pass over the data), up to MAX_OUTLIER_ROUNDS per group
+            nout = S.mask_outliers(params.outlier, max_rounds=MAX_OUTLIER_ROUNDS)
+            o = S.last_outliers
+            if len(o["capped"]):
+                worst = ", ".join(f"({h[g]:g}, {k[g]:g}, {l[g]:g})" for g in o["capped"][:5])
+                logger.warning(
+                    "Outlier rejection stopped after {} rounds in {} group(s), still finding outliers: {}{}",
+                    MAX_OUTLIER_ROUNDS,
+                    len(o["capped"]),
+                    worst,
+                    ", ..." if len(o["capped"]) > 5 else "",
+                )
+            if poisson:
+                nhigh, nlow = o["nhigh"], o["nlow"]
+                logger.info(
+                    "Removed {} observations in {} outlier transits (|leave-one-out residual| >{} sigma; {} high, "
+                    "{} low; {} round(s))",
+                    nout, o["high"] + o["low"], params.outlier, o["high"], o["low"], o["rounds"],
+                )  # fmt: skip
             else:
-                # rounds repeat within each group (one pass over the data), up to MAX_OUTLIER_ROUNDS per group
-                nout = S.mask_outliers(None, params.outlier, max_rounds=MAX_OUTLIER_ROUNDS)
-                o = S.last_outliers
-                if len(o["capped"]):
-                    worst = ", ".join(f"({h[g]:g}, {k[g]:g}, {l[g]:g})" for g in o["capped"][:5])
-                    logger.warning(
-                        "Outlier rejection stopped after {} rounds in {} group(s), still finding outliers: {}{}",
-                        MAX_OUTLIER_ROUNDS,
-                        len(o["capped"]),
-                        worst,
-                        ", ..." if len(o["capped"]) > 5 else "",
-                    )
-                if poisson:
-                    nhigh, nlow = o["nhigh"], o["nlow"]
-                    logger.info(
-                        "Removed {} observations in {} outlier transits (|leave-one-out residual| >{} sigma; {} high, "
-                        "{} low; {} round(s))",
-                        nout, o["high"] + o["low"], params.outlier, o["high"], o["low"], o["rounds"],
-                    )  # fmt: skip
-                else:
-                    logger.info(
-                        "Removed {} outliers (|leave-one-out residual| >{} sigma; {} high, {} low; {} round(s))",
-                        nout,
-                        params.outlier,
-                        o["high"],
-                        o["low"],
-                        o["rounds"],
-                    )
+                logger.info(
+                    "Removed {} outliers (|leave-one-out residual| >{} sigma; {} high, {} low; {} round(s))",
+                    nout,
+                    params.outlier,
+                    o["high"],
+                    o["low"],
+                    o["rounds"],
+                )
         logger.info("Merging again...")
         with P.step("merge"):
             Im, sigmam, counts = S.merge()
@@ -212,7 +206,7 @@ def run_merge(params):
         )
 
     split = params.split
-    if split is not None:
+    if split != "none":
         with P.step("split", mode=split):
             if split in ("weightedRandomHalf", "randomHalf"):
                 if split == "weightedRandomHalf":

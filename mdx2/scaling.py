@@ -7,7 +7,7 @@ lambda recipe alpha tr(A'A)/tr(B'B), the lsqr solve, chi2, the offset threshold 
 masking. The passes over the observations are compiled multi-threaded kernels (mdx2._scaling_kernels): A'A, A'y and
 y'y for a fit are accumulated in ONE pass with each model's weights and targets computed inline, A'A as neighbour
 slots on the control-point grid; merging and masking are threaded; masked observations get zero weight. Threads:
-mdx2.parallel.set_threads. The previous implementation is mdx2.scaling_reference.
+mdx2.parallel.set_threads. The previous implementation (mdx2 <= 1.0.5) is in tests/reference/scaling.py.
 """
 
 import copy
@@ -25,7 +25,6 @@ from mdx2._scaling_kernels import (
     k_merge,
     k_merge_counts,
     k_normal,
-    k_outliers,
     k_outliers_loo,
     k_outliers_voxel,
     k_sigma_pred,
@@ -828,80 +827,59 @@ class ScaledData:
         )
         return out
 
-    def mask_outliers(self, Im, nsigma, method="two_sided", max_rounds=1):
-        """Mask outliers; returns how many.
+    def mask_outliers(self, nsigma, max_rounds=1):
+        """Mask outliers (two-sided); returns how many.
 
-        "two_sided": per group, the observation with the largest leave-one-out residual |r| (against the weighted
-        mean of the others, with both variances) if |r| > nsigma; both observations of a pair. Repeated within each
-        group until none is left or for max_rounds rounds (1: at most one per group; Im unused: sums from the current
-        scale and offset). In self.last_outliers: counts above / below the others' mean, the most rounds any group
-        needed ("rounds"), and the groups still finding outliers after max_rounds ("capped", indices).
-        "legacy" (mdx2 <= 1.0.5): (scale (Im + offset) - I) / sigma > nsigma, i.e. observations below the merged
-        value only, all in one pass.
+        Per group, the observation with the largest leave-one-out residual |r| (against the weighted mean of the
+        others, with both variances; sums from the current scale and offset) if |r| > nsigma; both observations of a
+        pair. Repeated within each group until none is left or for max_rounds rounds (1: at most one per group). In
+        self.last_outliers: counts above / below the others' mean, the most rounds any group needed ("rounds"), and
+        the groups still finding outliers after max_rounds ("capped", indices). Poisson statistics: whole transits,
+        compared in count space. (mdx2 <= 1.0.5 masked observations below the merged value only, in one pass.)
         """
-        if method == "two_sided":
-            if max_rounds < 1:
-                raise ValueError(f"max_rounds must be >= 1, got {max_rounds}")
-            G = self._ihmax + 1
-            nhigh, nlow, nrounds = (np.empty(G, dtype=np.int64) for _ in range(3))
-            capped = np.empty(G, dtype=np.int8)
-            before = self.count()
-            if self.poisson:  # whole voxels, count space; high / low count voxels
-                k_outliers_voxel(
-                    self._gvstart, self._vstart, self._vorder, self.mask, self._C, self._bkg, self._expo, self.scale,
-                    self.offset, float(nsigma), int(max_rounds), nhigh, nlow, nrounds, capped,
-                )  # fmt: skip
-                n = before - self.count()
-                self.last_outliers = dict(
-                    high=int(nhigh.sum()), low=int(nlow.sum()), total=n, rounds=int(nrounds.max(initial=0)),
-                    capped=np.flatnonzero(capped), unit="voxels", nhigh=nhigh, nlow=nlow,
-                )  # fmt: skip
-                return n
-            k_outliers_loo(
-                self._gstart,
-                self._order,
-                self.mask,
-                self._I,
-                self._sigma,
-                self.scale,
-                self.offset,
-                float(nsigma),
-                int(max_rounds),
-                nhigh,
-                nlow,
-                nrounds,
-                capped,
-            )
+        if max_rounds < 1:
+            raise ValueError(f"max_rounds must be >= 1, got {max_rounds}")
+        G = self._ihmax + 1
+        nhigh, nlow, nrounds = (np.empty(G, dtype=np.int64) for _ in range(3))
+        capped = np.empty(G, dtype=np.int8)
+        before = self.count()
+        if self.poisson:  # whole voxels, count space; high / low count voxels
+            k_outliers_voxel(
+                self._gvstart, self._vstart, self._vorder, self.mask, self._C, self._bkg, self._expo, self.scale,
+                self.offset, float(nsigma), int(max_rounds), nhigh, nlow, nrounds, capped,
+            )  # fmt: skip
             n = before - self.count()
             self.last_outliers = dict(
-                high=int(nhigh.sum()),
-                low=int(nlow.sum()),
-                total=n,
-                rounds=int(nrounds.max(initial=0)),
-                capped=np.flatnonzero(capped),
-                unit="observations",
-                nhigh=nhigh,
-                nlow=nlow,
-            )
+                high=int(nhigh.sum()), low=int(nlow.sum()), total=n, rounds=int(nrounds.max(initial=0)),
+                capped=np.flatnonzero(capped), unit="voxels", nhigh=nhigh, nlow=nlow,
+            )  # fmt: skip
             return n
-        if method != "legacy":
-            raise ValueError(f"Unknown outlier method {method!r} (use 'two_sided' or 'legacy')")
-        if self.poisson:
-            raise ValueError("legacy outlier rejection needs Gaussian statistics")
-        n = int(
-            k_outliers(
-                self.mask,
-                self._I,
-                self._sigma,
-                self._ih,
-                np.asarray(Im, dtype=np.float64),
-                self.scale,
-                self.offset,
-                float(nsigma),
-                self.nchunk,
-            )
+        k_outliers_loo(
+            self._gstart,
+            self._order,
+            self.mask,
+            self._I,
+            self._sigma,
+            self.scale,
+            self.offset,
+            float(nsigma),
+            int(max_rounds),
+            nhigh,
+            nlow,
+            nrounds,
+            capped,
         )
-        self.last_outliers = dict(high=0, low=n, total=n, rounds=1, capped=np.empty(0, dtype=np.int64))
+        n = before - self.count()
+        self.last_outliers = dict(
+            high=int(nhigh.sum()),
+            low=int(nlow.sum()),
+            total=n,
+            rounds=int(nrounds.max(initial=0)),
+            capped=np.flatnonzero(capped),
+            unit="observations",
+            nhigh=nhigh,
+            nlow=nlow,
+        )
         return n
 
     def count(self, sl=slice(None)):

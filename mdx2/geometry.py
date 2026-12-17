@@ -321,8 +321,8 @@ class Symmetry:
         """Map Miller indices to the asymmetric unit: (h, k, l, op) with op the index of the Laue operator used (the
         lowest index that maps into the asymmetric unit). Rows are processed in blocks (bounded temporaries); the
         operators are applied and the results selected in compiled loops, the asymmetric-unit test is numexpr. Same
-        result as to_asu_reference (identical for integer indices); indices that no operator maps into the asymmetric
-        unit (an inconsistent symmetry) give 0 here, uninitialized values there."""
+        result as mdx2 <= 1.0.5 (tests/reference/asu.py; identical for integer indices); indices that no operator maps
+        into the asymmetric unit (an inconsistent symmetry) give 0 here, uninitialized values there."""
         h, k, l = (a if isinstance(a, np.ndarray) else np.array(a) for a in (h, k, l))  # noqa: E741
         shape = h.shape
         out_dtype = np.result_type(h, k, l)
@@ -338,29 +338,6 @@ class Symmetry:
                 hn, kn, ln = _apply_laue_op(ops[m], hb, kb, lb)
                 _select_asu(self.is_asu(hn, kn, ln), hn, kn, ln, m, ho[sl], ko[sl], lo[sl], opindex[sl])
         return ho.reshape(shape), ko.reshape(shape), lo.reshape(shape), opindex.reshape(shape)
-
-    def to_asu_reference(self, h, k, l):  # noqa: E741
-        """mdx2 <= 1.0.5 implementation of to_asu (whole-array temporaries; tensordot and masked assignment per
-        operator). Kept for tests."""
-        if not isinstance(h, np.ndarray):
-            h = np.array(h)
-            k = np.array(k)
-            l = np.array(l)
-
-        opindex = np.empty_like(h, dtype=int)
-        ops = self.laue_group_operators
-
-        hkl_in = np.stack((h, k, l))
-        hkl_out = np.empty_like(hkl_in)
-
-        for n in reversed(range(ops.shape[0])):
-            op = ops[n, :]
-            hkl_n = np.tensordot(op.T, hkl_in, axes=1)
-            is_asu = self.is_asu(hkl_n[0, ...], hkl_n[1, ...], hkl_n[2, ...])
-            opindex[is_asu] = n
-            hkl_out[:, is_asu] = hkl_n[:, is_asu]
-
-        return hkl_out[0, ...], hkl_out[1, ...], hkl_out[2, ...], opindex
 
     def to_nexus(self):
         return NXgroup(

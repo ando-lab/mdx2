@@ -13,6 +13,7 @@ from simple_parsing import field
 from mdx2.command_line import log_parallel_backend, make_argument_parser, with_logging, with_parsing
 from mdx2.geometry import GridData
 from mdx2.io import loadobj, nxload, saveobj
+from mdx2.parallel import resolve_nproc
 from mdx2.utils import slice_sections
 
 
@@ -26,7 +27,7 @@ class Parameters:
     valid_range: Optional[Tuple[int, int]] = None  # minimum and maximum valid data values
     outfile: str = "binned.nxs"  # name of the output NeXus file
     logfile: str = "mdx2.bin_image_series.log"  # name of the log file
-    nproc: int = 1  # number of parallel processes (or 1 for sequential, -1 for all CPUs, -N for all but N+1)
+    nproc: int = -1  # use at most N CPU cores (-1: all available); one process per slab of frames
 
     def __post_init__(self):
         """Validate bins and valid_range parameters"""
@@ -104,8 +105,8 @@ def run_bin_image_series(params):
         msk = image_series._as_np(mask[sl, :, :]) if mask is not None else None
         return bin_slab(data, image_series._maskval, valid_range, msk, y_starts, x_starts)
 
-    logger.info("Binning {} image slabs (requested n_jobs: {})...", len(sl_0), nproc)
-    with Parallel(n_jobs=nproc, verbose=10) as parallel:
+    logger.info("Binning {} image slabs...", len(sl_0))
+    with Parallel(n_jobs=resolve_nproc(nproc, limit=len(sl_0)), verbose=10) as parallel:
         log_parallel_backend(parallel)
         new_data = np.stack(parallel(delayed(binslab)(sl) for sl in sl_0))
     logger.info("Binning computation completed")

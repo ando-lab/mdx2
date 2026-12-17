@@ -1,4 +1,4 @@
-"""Columns of hkl tables for scaling and merging (no numba: shared by mdx2.scale and mdx2.merge, both engines)."""
+"""Columns of hkl tables for scaling and merging (no numba: shared by mdx2.scale and mdx2.merge)."""
 
 import numpy as np
 

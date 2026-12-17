@@ -60,7 +60,7 @@ def test_matches_brute_force(nthreads):
     want_mask = mask
     for _ in range(4):  # repeated calls: one more per group each time
         want_mask, (high, low) = brute_force(I, sigma, ih, scale, offset, want_mask, 3.0)
-        n = S.mask_outliers(None, 3.0)
+        n = S.mask_outliers(3.0)
         np.testing.assert_array_equal(S.mask, want_mask)
         assert (S.last_outliers["high"], S.last_outliers["low"]) == (high, low)
         assert n == S.last_outliers["total"]
@@ -74,19 +74,19 @@ def group(values, sigma=1.0):
 def test_single_spike_only_spike_masked():
     for spike, side in ((60.0, "high"), (-40.0, "low")):
         S = group([10.0, 10.5, 9.5, 10.2, 9.8, spike])
-        assert S.mask_outliers(None, 5.0) == 1
+        assert S.mask_outliers(5.0) == 1
         assert S.mask.tolist() == [False] * 5 + [True]
         assert S.last_outliers[side] == 1
-        assert S.mask_outliers(None, 5.0) == 0  # the rest agree
+        assert S.mask_outliers(5.0) == 0  # the rest agree
 
 
 def test_pairs_and_singletons():
     S = group([10.0, 30.0])  # |r| = 20 / sqrt(2) > 5: no way to tell which one, both go
-    assert S.mask_outliers(None, 5.0) == 2 and S.mask.all()
+    assert S.mask_outliers(5.0) == 2 and S.mask.all()
     S = group([10.0, 12.0])  # |r| = 2 / sqrt(2): keep
-    assert S.mask_outliers(None, 5.0) == 0
+    assert S.mask_outliers(5.0) == 0
     S = group([1000.0])  # nothing to compare with
-    assert S.mask_outliers(None, 5.0) == 0
+    assert S.mask_outliers(5.0) == 0
 
 
 def data_many_outliers(seed=1, n_groups=300):
@@ -117,18 +117,18 @@ def test_rounds_within_groups_match_repeated_calls(max_rounds, nthreads):
     ref = ScaledData(I, sigma, ih, scale=scale.copy(), offset=offset.copy(), mask=mask.copy())
     high = low = rounds = 0
     for _ in range(max_rounds):
-        if ref.mask_outliers(None, 3.0) == 0:
+        if ref.mask_outliers(3.0) == 0:
             break
         rounds += 1
         high += ref.last_outliers["high"]
         low += ref.last_outliers["low"]
     S = ScaledData(I, sigma, ih, scale=scale.copy(), offset=offset.copy(), mask=mask.copy())
-    n = S.mask_outliers(None, 3.0, max_rounds=max_rounds)
+    n = S.mask_outliers(3.0, max_rounds=max_rounds)
     np.testing.assert_array_equal(S.mask, ref.mask)
     o = S.last_outliers
     assert (o["high"], o["low"], o["rounds"], n) == (high, low, rounds, int(S.mask.sum() - mask.sum()))
     before = ref.mask.copy()
-    ref.mask_outliers(None, 3.0)
+    ref.mask_outliers(3.0)
     np.testing.assert_array_equal(o["capped"], np.unique(ih[ref.mask & ~before]))
     if max_rounds == 1000:
         assert o["rounds"] > 5 and len(o["capped"]) == 0  # converged, after several rounds in some groups
@@ -136,4 +136,4 @@ def test_rounds_within_groups_match_repeated_calls(max_rounds, nthreads):
 
 def test_max_rounds_validated():
     with pytest.raises(ValueError, match="max_rounds"):
-        group([1.0, 2.0]).mask_outliers(None, 5.0, max_rounds=0)
+        group([1.0, 2.0]).mask_outliers(5.0, max_rounds=0)

@@ -8,8 +8,9 @@ import numpy as np
 import pytest
 
 from mdx2.scaling import BatchModelRefiner, ScaledData
-from mdx2.scaling_reference import BatchModelRefiner as RefBatchModelRefiner
-from mdx2.scaling_reference import ScaledData as RefScaledData
+
+from .reference.scaling import BatchModelRefiner as RefBatchModelRefiner
+from .reference.scaling import ScaledData as RefScaledData
 
 
 def synthetic(n_groups=3000, mult=8, seed=0):
@@ -75,9 +76,3 @@ def test_scaling_matches_reference(nthreads):
             u_fast = getattr(br_fast, name).model.u
             scale = np.abs(u_ref).max()
             assert np.abs(u_fast - u_ref).max() <= 1e-3 * scale, (k, name)
-    # outlier masking
-    for MR in (ref, fast):
-        MR.apply()
-    n_ref = ref.data.mask_outliers(ref.data.merge()[0], 3.0)
-    n_fast = fast.data.mask_outliers(fast.data.merge()[0], 3.0, method="legacy")
-    assert n_fast == n_ref
