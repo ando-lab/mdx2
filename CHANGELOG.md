@@ -8,6 +8,12 @@ Dependencies.
 
 - dxtbx >= 3.28.1 (DIALS >= 3.28.1), the first release that reads NXmx files whose `depends_on` chain is broken, such as the CHESS Eiger 16M master files (cctbx/dxtbx#866). dxtbx 3.28.1 is built for Python >= 3.11, so mdx2 now requires Python >= 3.11 (previously 3.10, which `env.yaml` pinned).
 - CHESS Eiger data no longer need the dials-extensions format class to be read. Its header gives the rotation axis as (1, 0, 0), but the CHESS goniometer rotates the other way: pass `geometry.goniometer.axis=-1,0,0` to `dials.import` (which dials-extensions did automatically). `mdx2.import_data` is unaffected: it takes the geometry from the `.expt` file. For CHESS Eiger data recorded with detector firmware older than 2022.1.2, whose module size dials-extensions also corrects, the extension can still be installed.
+- xarray and matplotlib are now required (`pyproject.toml`; `env.yaml` already listed them). `mdx2.report` imports both, so a pip-only install could not run it.
+
+xarray. Gridded objects convert to labelled xarray arrays for analysis and plotting:
+
+- `to_xarray()` on `GridData`, `MillerIndex` (Dataset of h, k, l on phi, iy, ix), `Corrections` (one variable per correction on iy, ix), `HKLGrid` (one variable per column on fractional h, k, l) and `ImageSeries` (counts as float32 with masked pixels NaN, `exposure_time` along phi; take a slice first, e.g. `image_series[:10, :, :].to_xarray()`, since it reads every frame it covers). xarray is imported only when these are called, so the command-line tools don't load it.
+- Fixed: `plot()` on any scaling model raised an error (it referred to `to_xarray` without calling it); `AbsorptionModel.to_xarray` and `DetectorModel.to_xarray` labelled the `iy` axis with the `ix` coordinates; `DetectorModel.from_xarray` returned an `AbsorptionModel` (and failed).
 
 Command line (#93). Scripts written for 1.x need the changes marked *removed*.
 

@@ -20,6 +20,8 @@ classifiers = [
 dependencies = [
     "numpy",
     "pandas",
+    "xarray",  # to_xarray methods, mdx2.report
+    "matplotlib",  # mdx2.report
     "scipy",
     "dxtbx>=3.28.1",  # NXmx depends_on fix (cctbx/dxtbx#866): recent Eiger files, e.g. CHESS
     "hdf5plugin",

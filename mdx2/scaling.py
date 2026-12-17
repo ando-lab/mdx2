@@ -35,10 +35,11 @@ from mdx2._scaling_kernels import (
 from mdx2.parallel import check_count
 from mdx2.profiling import note
 
-try:
-    import xarray as xr
-except ImportError:
-    pass  # fail silently... xarray features still in development
+
+def _xr():
+    import xarray as xr  # noqa: PLC0415 (only for to_xarray / plot: the command-line tools import this module)
+
+    return xr
 
 
 class InterpLin3:
@@ -394,7 +395,7 @@ class _BaseModel:
         self.u = val.reshape(self.shape, order="F")
 
     def plot(self, *args, **kwargs):
-        self.to_xarray.plot(*args, **kwargs)
+        return self.to_xarray().plot(*args, **kwargs)
 
     def copy(self):
         SM = copy.copy(self)
@@ -434,7 +435,7 @@ class ScalingModel(_BaseModel):
         return ScalingModel(nxdata.phi.nxvalue, nxdata.u.nxvalue)
 
     def to_xarray(self):
-        da = xr.DataArray(self.u, dims=("phi"), coords={"phi": self.x})
+        da = _xr().DataArray(self.u, dims=("phi",), coords={"phi": self.x})
         return da
 
     @staticmethod
@@ -479,7 +480,7 @@ class AbsorptionModel(_BaseModel):
         return AbsorptionModel(nxdata.ix.nxvalue, nxdata.iy.nxvalue, nxdata.phi.nxvalue, nxdata.u.nxvalue)
 
     def to_xarray(self):
-        da = xr.DataArray(self.u, dims=("ix", "iy", "phi"), coords={"ix": self.x, "iy": self.x, "phi": self.z})
+        da = _xr().DataArray(self.u, dims=("ix", "iy", "phi"), coords={"ix": self.x, "iy": self.y, "phi": self.z})
         return da
 
     @staticmethod
@@ -524,7 +525,7 @@ class OffsetModel(_BaseModel):
         return OffsetModel(nxdata.s.nxvalue, nxdata.phi.nxvalue, nxdata.u.nxvalue)
 
     def to_xarray(self):
-        da = xr.DataArray(self.u, dims=("s", "phi"), coords={"s": self.x, "phi": self.y})
+        da = _xr().DataArray(self.u, dims=("s", "phi"), coords={"s": self.x, "phi": self.y})
         return da
 
     @staticmethod
@@ -568,14 +569,14 @@ class DetectorModel(_BaseModel):
         return DetectorModel(nxdata.ix.nxvalue, nxdata.iy.nxvalue, nxdata.u.nxvalue)
 
     def to_xarray(self):
-        da = xr.DataArray(self.u, dims=("ix", "iy"), coords={"ix": self.x, "iy": self.x})
+        da = _xr().DataArray(self.u, dims=("ix", "iy"), coords={"ix": self.x, "iy": self.y})
         return da
 
     @staticmethod
     def from_xarray(da):
         x = da.coords["ix"].data
         y = da.coords["iy"].data
-        return AbsorptionModel(x, y, da.data)
+        return DetectorModel(x, y, da.data)
 
 
 KIND_B, KIND_A, KIND_C, KIND_D = 0, 1, 2, 3
