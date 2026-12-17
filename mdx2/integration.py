@@ -14,8 +14,9 @@ from collections import defaultdict
 
 import numexpr as ne
 import numpy as np
+import pandas as pd
 
-from mdx2._integration_kernels import bin_chunk_kernel
+from mdx2._integration_kernels import bin_chunk_kernel, observe_chunk_kernel
 from mdx2.data import HKLTable
 from mdx2.geometry import GaussianPeak, PeakMask, StaticMask, peak_expression
 from mdx2.utils import _base_fraction
@@ -80,7 +81,105 @@ def bin_chunk(image_series, sl, miller_index, mask=None, ndiv=(1, 1, 1), timer=N
     ims = image_series[sl]
     data = np.ascontiguousarray(ims.data)
     t1 = t()
+    args, box_lo, box_shape = _kernel_arguments(ims, data, sl, miller_index, mask, ndiv)
+    t2 = t()
+    pixels, s_phi, s_iy, s_ix, s_counts, s_sec = bin_chunk_kernel(*args)
+    t3 = t()
+    nd = np.asarray(ndiv, dtype=np.int64)
+    nz = np.flatnonzero(pixels)
+    tab = None
+    if nz.size:
+        Hb, Kb, Lb = np.unravel_index(nz, tuple(box_shape))
+        tab = HKLTable(
+            (Hb + box_lo[0]) / nd[0], (Kb + box_lo[1]) / nd[1], (Lb + box_lo[2]) / nd[2], ndiv=tuple(ndiv),
+            pixels=pixels[nz], phi=s_phi[nz], iy=s_iy[nz], ix=s_ix[nz], counts=s_counts[nz], seconds=s_sec[nz],
+        )  # fmt: skip
+    if timer is not None:
+        for k, v in (("read", t1 - t0), ("prepare", t2 - t1), ("kernel", t3 - t2), ("table", t() - t3)):
+            timer[k] = timer.get(k, 0.0) + v
+    return tab
 
+
+_SUMS = ("pixels", "phi", "iy", "ix", "counts", "seconds")
+
+
+def observe_column(image_series, slices, miller_index, mask=None, ndiv=(1, 1, 1), max_frames=1, timer=None):
+    """Observations of one column of chunks (slices ordered along phi; one detector module). A voxel's observation
+    starts at the first frame the voxel appears in and ends after max_frames frames, or earlier if the voxel is absent
+    from a frame (no valid, unmasked pixel in the column); its next appearance starts a new observation. Observations
+    continue across chunk boundaries, so they do not depend on the chunk depth.
+
+    Returns a DataFrame, or None if empty: H, K, L (subdivided indices, h * ndiv, as integers), start (first frame of
+    the observation in the scan), sums pixels, phi, iy, ix, counts, seconds; sorted by (H, K, L, start).
+    """
+    t = time.perf_counter
+    nframes = image_series.data.shape[0]
+    names = ("voxel", "start") + _SUMS
+    done = []  # finished observations: dicts of arrays with global keys H, K, L
+    carry = None  # observations that may continue into the next chunk (with their voxel's last frame)
+    for sl in slices:
+        t0 = t()
+        ims = image_series[sl]
+        data = np.ascontiguousarray(ims.data)
+        t1 = t()
+        p0, p1 = sl[0].indices(nframes)[:2]
+        args, box_lo, box_shape = _kernel_arguments(ims, data, sl, miller_index, mask, ndiv)
+        nbox = int(np.prod(box_shape))
+        cur = np.full(nbox, -1, np.int64)  # per voxel of the box: current observation, its first frame, last frame
+        start = np.zeros(nbox, np.int64)
+        last = np.full(nbox, -2, np.int64)
+        m = 0
+        if carry is not None:
+            local = [carry[c] - lo for c, lo in zip("HKL", box_lo)]
+            inside = np.logical_and.reduce([(x >= 0) & (x < n) for x, n in zip(local, box_shape)])
+            keep = inside & (carry["last"] == p0 - 1) & (p0 - carry["start"] < max_frames)
+            done.append({c: a[~keep] for c, a in carry.items()})
+            m = int(keep.sum())
+        frame = int(np.prod(data.shape[1:]))
+        cap = m + 2 * frame
+        o = [np.zeros(cap, np.int64), np.zeros(cap, np.int64), np.zeros(cap, np.int64)]
+        o += [np.zeros(cap) for _ in _SUMS[1:]]
+        if m:
+            v = np.ravel_multi_index([x[keep] for x in local], tuple(box_shape))
+            cur[v] = np.arange(m)
+            start[v] = carry["start"][keep]
+            last[v] = carry["last"][keep]
+            o[0][:m] = v
+            for a, c in zip(o[1:], names[1:]):
+                a[:m] = carry[c][keep]
+        t2 = t()
+        n, i = m, 0
+        while True:
+            n, i = observe_chunk_kernel(*args, p0, max_frames, cur, start, last, *o, n, i)
+            if i == data.shape[0]:
+                break
+            cap = max(2 * cap, n + 2 * frame)  # room for at least two more frames
+            o = [np.concatenate([a, np.zeros(cap - a.size, a.dtype)]) for a in o]
+        t3 = t()
+        o = {c: a[:n] for c, a in zip(names, o)}
+        v = o.pop("voxel")
+        for c, x, lo in zip("HKL", np.unravel_index(v, tuple(box_shape)), box_lo):
+            o[c] = x + lo
+        o["last"] = last[v]
+        # may continue: still its voxel's current observation, the voxel is in the chunk's last frame, not full
+        open_ = (cur[v] == np.arange(n)) & (o["last"] == p1 - 1) & (p1 - o["start"] < max_frames)
+        done.append({c: a[~open_] for c, a in o.items()})
+        carry = {c: a[open_] for c, a in o.items()}
+        if timer is not None:
+            for k, x in (("read", t1 - t0), ("prepare", t2 - t1), ("kernel", t3 - t2), ("table", t() - t3)):
+                timer[k] = timer.get(k, 0.0) + x
+    if carry is not None:
+        done.append(carry)
+    cols = ("H", "K", "L", "start") + _SUMS
+    df = pd.DataFrame({c: np.concatenate([d[c] for d in done]) for c in cols}) if done else None
+    if df is None or not len(df):
+        return None
+    return df.sort_values(["H", "K", "L", "start"], ignore_index=True)
+
+
+def _kernel_arguments(ims, data, sl, miller_index, mask, ndiv):
+    """Arguments of the binning kernels for one chunk (ims = image_series[sl], data = its counts, C-contiguous), and
+    the box of subdivided indices the voxels are numbered in: (arguments, box_lo, box_shape)."""
     mi = miller_index
     bs = _base_fraction(ims.phi, axis=mi.phi), _base_fraction(ims.iy, axis=mi.iy), _base_fraction(ims.ix, axis=mi.ix)
     order = np.argsort([b.size for b, _ in bs]).astype(np.int64)  # as mdx2.utils._quick_trilinear_g2g
@@ -120,9 +219,8 @@ def bin_chunk(image_series, sl, miller_index, mask=None, ndiv=(1, 1, 1), timer=N
         use_static = True
     elif mask is not None:
         raise TypeError(f"unsupported mask type {type(mask).__name__}")
-    t2 = t()
 
-    pixels, s_phi, s_iy, s_ix, s_counts, s_sec = bin_chunk_kernel(
+    args = (
         data, ims._maskval, static, use_static, use_peak, bragg,
         bsort[0], fsort[0], bsort[1], fsort[1], bsort[2], fsort[2], order,
         Hg, Kg, Lg,
@@ -130,19 +228,7 @@ def bin_chunk(image_series, sl, miller_index, mask=None, ndiv=(1, 1, 1), timer=N
         np.asarray(ims.exposure_times, dtype=float),
         W, r0, cut2, allowed, a_lo, nd, box_lo, box_shape, bool(order[2] == 2),
     )  # fmt: skip
-    t3 = t()
-    nz = np.flatnonzero(pixels)
-    tab = None
-    if nz.size:
-        Hb, Kb, Lb = np.unravel_index(nz, tuple(box_shape))
-        tab = HKLTable(
-            (Hb + box_lo[0]) / nd[0], (Kb + box_lo[1]) / nd[1], (Lb + box_lo[2]) / nd[2], ndiv=tuple(ndiv),
-            pixels=pixels[nz], phi=s_phi[nz], iy=s_iy[nz], ix=s_ix[nz], counts=s_counts[nz], seconds=s_sec[nz],
-        )  # fmt: skip
-    if timer is not None:
-        for k, v in (("read", t1 - t0), ("prepare", t2 - t1), ("kernel", t3 - t2), ("table", t() - t3)):
-            timer[k] = timer.get(k, 0.0) + v
-    return tab
+    return args, box_lo, box_shape
 
 
 def log_timers(timers, wall, verbose=False):
