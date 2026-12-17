@@ -9,8 +9,13 @@ import pytest
 
 from mdx2.command_line.merge import Parameters as MergeParams
 from mdx2.command_line.merge import run_merge
+from mdx2.command_line.scale import (
+    AbsorptionModelParameters,
+    DetectorModelParameters,
+    OffsetModelParameters,
+    run_scale,
+)
 from mdx2.command_line.scale import Parameters as ScaleParams
-from mdx2.command_line.scale import run_scale
 from mdx2.data import HKLTable
 from mdx2.dxtbx_machinery import calc_zeta
 from mdx2.geometry import Corrections
@@ -217,7 +222,7 @@ def test_voxel_outliers_match_oracle(nthreads):
     S = data(D)
     S.mask[::11] = True
     want, high, low = voxel_outliers_oracle(D, S.mask, 4.0)
-    n = S.mask_outliers(None, 4.0, max_rounds=100)
+    n = S.mask_outliers(4.0, max_rounds=100)
     np.testing.assert_array_equal(S.mask, want)
     o = S.last_outliers
     assert (o["high"], o["low"]) == (high, low)
@@ -238,7 +243,7 @@ def test_voxel_outliers_mask_whole_voxels_only():
     D["C"][24:30] = 600.0  # voxel 4: every piece 50% high
     D["I"], D["sigma"] = D["C"].copy(), np.sqrt(D["C"])
     S = data(D)
-    S.mask_outliers(None, 5.0, max_rounds=100)
+    S.mask_outliers(5.0, max_rounds=100)
     np.testing.assert_array_equal(np.flatnonzero(S.mask), np.arange(24, 30))
     assert (S.last_outliers["high"], S.last_outliers["low"]) == (1, 0)
 
@@ -350,7 +355,17 @@ def test_scale_and_merge_commands(tmp_path):
     D = synthetic(n_groups=1500, mean_I=20.0, seed=8)
     hkl_file, hkl = write_tables(tmp_path, D)
     scales = str(tmp_path / "scales.nxs")
-    run_scale(ScaleParams(hkl=[hkl_file], outfile=[scales], nproc=2))
+    off = dict(enable=False)  # scaling model only: the other three (on by default) overfit this small synthetic set
+    run_scale(
+        ScaleParams(
+            hkl=[hkl_file],
+            outfile=[scales],
+            nproc=2,
+            offset=OffsetModelParameters(**off),
+            absorption=AbsorptionModelParameters(**off),
+            detector=DetectorModelParameters(**off),
+        )
+    )
     merged = str(tmp_path / "merged.nxs")
     run_merge(MergeParams(hkl=[hkl_file], scale=[scales], outfile=merged, outlier=5.0, nproc=2))
     out = loadobj(merged, "hkl_table")

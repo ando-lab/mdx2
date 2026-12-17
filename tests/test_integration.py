@@ -1,4 +1,4 @@
-"""Fast integration engine (mdx2.integration.bin_chunk, chunk-column tasks) vs the reference code paths."""
+"""Integration (mdx2.integration.bin_chunk, chunk-column tasks) vs the mdx2 <= 1.0.5 code paths (tests/reference)."""
 
 import numpy as np
 import pandas as pd
@@ -13,6 +13,8 @@ from mdx2.integration import MillerIndexRegion, bin_chunk, chunk_columns
 from mdx2.io import has_object, loadobj, object_kind
 from mdx2.schema import validate
 
+from .reference import integrate as reference_integrate
+from .reference import reintegrate as reference
 from .test_peak_mask import make_masks, write_sweep
 
 
@@ -55,7 +57,8 @@ def test_reintegrate_engines(sweep):
     tabs = {}
     for engine in ("reference", "fast"):
         out = str(tmp_path / f"reint_{engine}.nxs")
-        run_reintegrate(ReintParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), outfile=out, engine=engine))
+        run = reference.run_reintegrate if engine == "reference" else run_reintegrate
+        run(ReintParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), outfile=out))
         tabs[engine] = loadobj(out, "hkl_table")
         assert object_kind(out, "hkl_table") == "merged"
         assert has_object(out, "crystal") and has_object(out, "symmetry")
@@ -85,8 +88,8 @@ def test_reintegrate_reproducible(sweep, engine):
     tabs = []
     for nproc in (1, 3):
         out = str(tmp_path / f"reint_{engine}_{nproc}.nxs")
-        run_reintegrate(ReintParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), outfile=out, engine=engine,
-                                    nproc=nproc))  # fmt: skip
+        run = reference.run_reintegrate if engine == "reference" else run_reintegrate
+        run(ReintParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), outfile=out, nproc=nproc))
         tabs.append(loadobj(out, "hkl_table"))
     a, b = tabs
     assert len(a) == len(b) > 0
@@ -98,8 +101,8 @@ def integrate(sweep, engine, name, max_spread=1.0):
     tmp_path, geom, dat, pk = sweep
     _, fd = make_masks(tmp_path, geom, dat, pk)
     out = str(tmp_path / f"int_{engine}_{name}.nxs")
-    run_integrate(IntParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), max_spread=max_spread, outfile=out,
-                            engine=engine))  # fmt: skip
+    run = reference_integrate.run_integrate if engine == "reference" else run_integrate
+    run(IntParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), max_spread=max_spread, outfile=out))
     t = loadobj(out, "hkl_table")
     df = pd.DataFrame({c: getattr(t, c) for c in ["h", "k", "l"] + list(t._data_keys)})
     return df.sort_values(["h", "k", "l", "n", "iy", "ix"], ignore_index=True)

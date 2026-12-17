@@ -17,7 +17,7 @@ from mdx2.data import Peaks
 from mdx2.geometry import GaussianPeak
 from mdx2.integration import chunk_columns, log_timers
 from mdx2.io import loadobj, saveobj
-from mdx2.parallel import available_cpus
+from mdx2.parallel import resolve_nproc
 
 
 @dataclass
@@ -30,19 +30,13 @@ class Parameters:
     sigma_cutoff: float = 3.0  # for outlier rejection in Gaussian peak fitting
     outfile: str = "peaks.nxs"  # name of the output NeXus file
     logfile: str = "mdx2.find_peaks.log"  # name of the log file
-    nproc: int = 1  # number of parallel processes (or 1 for sequential, -1 for all CPUs, -N for all but N+1)
-    engine: str = "fast"
-    """fast: one task per chunk column (detector module), pixels found with a compiled kernel; the Miller-index grid is
-    loaded only after the search, to index the peak pixels (same peaks, in the same order, as reference). reference:
-    mdx2 <= 1.0.5 (one task per chunk; kept for one release)"""
-    profile: bool = False  # log time per step, summed over the workers (fast engine)
+    nproc: int = -1  # use at most N CPU cores (-1: all available); one process per chunk column
+    profile: bool = False  # log time per step, summed over the workers
 
     def __post_init__(self):
         """Validate sigma_cutoff parameter"""
         if self.sigma_cutoff <= 0:
             raise ValueError(f"sigma_cutoff must be > 0, got {self.sigma_cutoff}")
-        if self.engine not in ("fast", "reference"):
-            raise ValueError(f"Unknown engine {self.engine!r} (use 'fast' or 'reference')")
 
 
 def find_peaks_column(image_series, slices, count_threshold):
@@ -76,89 +70,55 @@ def run_find_peaks(params):
     clock = time.perf_counter
     t0 = clock()
     logger.info("Loading geometry and image data...")
-    # fast engine: the Miller-index grid is loaded after the search (only the main process needs it, for indexing)
-    MI = loadobj(geom, "miller_index") if params.engine == "reference" else None
+    # the Miller-index grid is loaded after the search (only the main process needs it, for indexing)
     IS = loadobj(data, "image_series")
     P_.add("load", clock() - t0)
 
     logger.info("Finding pixels above threshold: {}", count_threshold)
 
-    if params.engine == "reference":
-        # Find peaks in parallel
-        def peaksearch(sl):
-            ims = IS[sl]
-            im_data = ims.data_masked
-            peaks = Peaks.where(im_data > count_threshold, ims.phi, ims.iy, ims.ix)
-            if peaks.size:
-                return peaks
+    columns = chunk_columns(IS)
+    logger.info(
+        "Searching for peaks in {} chunk columns (detector modules) of {} chunks each...", len(columns), len(columns[0])
+    )
+    n_jobs = resolve_nproc(nproc, limit=len(columns))  # at most one process per chunk column
 
-        slices = list(IS.chunk_slice_iterator())
-        logger.info("Searching for peaks in {} image chunks (requested n_jobs: {})...", len(slices), nproc)
-        t0 = clock()
-        with Parallel(n_jobs=nproc, verbose=10) as parallel:
-            log_parallel_backend(parallel)
-            peaklist = parallel(delayed(peaksearch)(sl) for sl in slices)
-        P_.add("tasks", clock() - t0)
-        logger.info("Peak search completed")
+    def column_task(slices):
+        return find_peaks_column(IS, slices, count_threshold)
 
-        peaks_nonempty = [p for p in peaklist if p is not None]
-        if not peaks_nonempty:
-            raise ValueError(
-                f"No peaks found above threshold {count_threshold}. Try lowering the threshold or check your data."
-            )
-        P = Peaks.stack(peaks_nonempty)
-        logger.info("Found {} peak pixels", P.size)
+    t0 = clock()
+    with Parallel(n_jobs=n_jobs, verbose=10) as parallel:
+        log_parallel_backend(parallel)
+        results = parallel(delayed(column_task)(c) for c in columns)
+    wall = clock() - t0
+    P_.add("tasks", wall)
+    log_timers([r[1] for r in results], wall, params.profile)
+    logger.info("Peak search completed")
 
-        logger.info("Indexing peaks...")
-        t0 = clock()
-        h, k, l = MI.interpolate(P.phi, P.iy, P.ix)  # noqa: E741
-        P_.add("index (main)", clock() - t0)
-    else:
-        columns = chunk_columns(IS)
-        logger.info(
-            "Searching for peaks in {} chunk columns (detector modules) of {} chunks each (requested n_jobs: {})...",
-            len(columns), len(columns[0]), nproc,
-        )  # fmt: skip
-        if nproc > len(columns) or (nproc < 0 and available_cpus() > len(columns)):
-            logger.info("At most {} processes are used (one per chunk column)", len(columns))
+    # order: chunks as chunk_slice_iterator (phi, then iy, then ix), pixels in C order (as mdx2 <= 1.0.5)
+    t0 = clock()
+    order = {(sl[0].start, sl[1].start, sl[2].start): i for i, sl in enumerate(IS.chunk_slice_iterator())}
+    parts = []
+    for c, (found, _) in zip(columns, results):
+        starts = {sl[0].start: (sl[1].start, sl[2].start) for sl in c}
+        parts += [(order[(z0, *starts[z0])], arrays) for z0, arrays in found]
+    if not parts:
+        raise ValueError(
+            f"No peaks found above threshold {count_threshold}. Try lowering the threshold or check your data."
+        )
+    parts.sort(key=lambda p: p[0])
+    P = Peaks(*(np.concatenate([p[1][i] for p in parts]) for i in range(3)))
+    del parts, results
+    P_.add("concatenate", clock() - t0)
+    logger.info("Found {} peak pixels", P.size)
 
-        def column_task(slices):
-            return find_peaks_column(IS, slices, count_threshold)
-
-        t0 = clock()
-        with Parallel(n_jobs=nproc, verbose=10) as parallel:
-            log_parallel_backend(parallel)
-            results = parallel(delayed(column_task)(c) for c in columns)
-        wall = clock() - t0
-        P_.add("tasks", wall)
-        log_timers([r[1] for r in results], wall, params.profile)
-        logger.info("Peak search completed")
-
-        # the reference engine's order: chunks as chunk_slice_iterator (phi, then iy, then ix), pixels in C order
-        t0 = clock()
-        order = {(sl[0].start, sl[1].start, sl[2].start): i for i, sl in enumerate(IS.chunk_slice_iterator())}
-        parts = []
-        for c, (found, _) in zip(columns, results):
-            starts = {sl[0].start: (sl[1].start, sl[2].start) for sl in c}
-            parts += [(order[(z0, *starts[z0])], arrays) for z0, arrays in found]
-        if not parts:
-            raise ValueError(
-                f"No peaks found above threshold {count_threshold}. Try lowering the threshold or check your data."
-            )
-        parts.sort(key=lambda p: p[0])
-        P = Peaks(*(np.concatenate([p[1][i] for p in parts]) for i in range(3)))
-        del parts, results
-        P_.add("concatenate", clock() - t0)
-        logger.info("Found {} peak pixels", P.size)
-
-        logger.info("Indexing peaks...")
-        t0 = clock()
-        MI = loadobj(geom, "miller_index")
-        P_.add("load geometry", clock() - t0)
-        t0 = clock()
-        h, k, l = MI.interpolate(P.phi, P.iy, P.ix)  # noqa: E741
-        del MI
-        P_.add("index (main)", clock() - t0)
+    logger.info("Indexing peaks...")
+    t0 = clock()
+    MI = loadobj(geom, "miller_index")
+    P_.add("load geometry", clock() - t0)
+    t0 = clock()
+    h, k, l = MI.interpolate(P.phi, P.iy, P.ix)  # noqa: E741
+    del MI
+    P_.add("index (main)", clock() - t0)
 
     dh = h - np.round(h)
     dk = k - np.round(k)

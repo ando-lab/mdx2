@@ -6,7 +6,6 @@ from mdx2.command_line.find_peaks import parse_arguments as find_peaks_parse_arg
 from mdx2.command_line.import_data import parse_arguments as import_data_parse_arguments
 from mdx2.command_line.import_geometry import parse_arguments as import_geometry_parse_arguments
 from mdx2.command_line.integrate import parse_arguments as integrate_parse_arguments
-from mdx2.command_line.map import parse_arguments as map_parse_arguments
 from mdx2.command_line.mask_peaks import parse_arguments as mask_peaks_parse_arguments
 from mdx2.command_line.merge import parse_arguments as merge_parse_arguments
 from mdx2.command_line.reintegrate import parse_arguments as reintegrate_parse_arguments
@@ -461,7 +460,7 @@ def test_bin_image_series_parse_arguments(args, expected, raises):
         ),
         # Zero outlier
         (
-            ["hkl.nxs", "--scale", "scale.nxs", "--outlier", "0"],
+            ["hkl.nxs", "--scale", "scale.nxs", "--outlier", "-1"],
             None,
             ValueError,  # __post_init__ raises ValueError for outlier <= 0
         ),
@@ -1033,79 +1032,3 @@ def test_reintegrate_parse_arguments(args, expected, raises):
         assert tuple(params.subdivide) == expected["subdivide"]
         assert params.outfile == expected["outfile"]
         assert params.nproc == expected["nproc"]
-
-
-@pytest.mark.parametrize(
-    "args,expected,raises",
-    [
-        # Valid case
-        (
-            [
-                "geometry.nxs",
-                "hkl_table.nxs",
-                "--limits",
-                "0",
-                "10",
-                "0",
-                "10",
-                "0",
-                "10",
-                "--outfile",
-                "map.nxs",
-            ],
-            {
-                "geom": "geometry.nxs",
-                "hkl": "hkl_table.nxs",
-                "limits": (0.0, 10.0, 0.0, 10.0, 0.0, 10.0),
-                "symmetry": True,
-                "signal": "intensity",
-                "outfile": "map.nxs",
-            },
-            None,
-        ),
-        # Valid limits: lmin == lmax
-        (
-            ["geometry.nxs", "hkl_table.nxs", "--limits", "0", "10", "0", "10", "5", "5"],
-            {
-                "geom": "geometry.nxs",
-                "hkl": "hkl_table.nxs",
-                "limits": (0.0, 10.0, 0.0, 10.0, 5.0, 5.0),
-                "symmetry": True,
-                "signal": "intensity",
-                "outfile": "map.nxs",
-            },
-            None,
-        ),
-        # Invalid limits: hmin > hmax
-        (
-            ["geometry.nxs", "hkl_table.nxs", "--limits", "10", "5", "0", "10", "0", "10"],
-            None,
-            ValueError,  # __post_init__ raises ValueError for hmin > hmax
-        ),
-        # Invalid limits: kmin > kmax
-        (
-            ["geometry.nxs", "hkl_table.nxs", "--limits", "0", "10", "11", "10", "0", "10"],
-            None,
-            ValueError,  # __post_init__ raises ValueError for kmin > kmax
-        ),
-        # Invalid limits: lmin > lmax
-        (
-            ["geometry.nxs", "hkl_table.nxs", "--limits", "0", "10", "0", "10", "15", "10"],
-            None,
-            ValueError,  # __post_init__ raises ValueError for lmin > lmax
-        ),
-    ],
-)
-def test_map_parse_arguments(args, expected, raises):
-    """Test the map command line argument parsing."""
-    if raises:
-        with pytest.raises(raises):
-            map_parse_arguments(args=args)
-    else:
-        params = map_parse_arguments(args=args)
-        assert params.geom == expected["geom"]
-        assert params.hkl == expected["hkl"]
-        assert tuple(params.limits) == expected["limits"]
-        assert params.symmetry == expected["symmetry"]
-        assert params.signal == expected["signal"]
-        assert params.outfile == expected["outfile"]

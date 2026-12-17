@@ -12,6 +12,7 @@ from simple_parsing import field  # pip install simple-parsing
 from mdx2.command_line import log_parallel_backend, make_argument_parser, with_logging, with_parsing
 from mdx2.geometry import GridData, PeakMask, peak_model_mask
 from mdx2.io import loadobj, saveobj
+from mdx2.parallel import resolve_nproc
 
 
 @dataclass
@@ -24,7 +25,7 @@ class Parameters:
     sigma_cutoff: float = 3.0  # contour level for drawing the peak mask
     outfile: str = "mask.nxs"  # name of the output NeXus file
     logfile: str = "mdx2.mask_peaks.log"  # name of the log file
-    nproc: int = 1  # number of parallel processes (or 1 for sequential, -1 for all CPUs, -N for all but N+1)
+    nproc: int = -1  # use at most N CPU cores (-1: all available); one process per image chunk
     bragg: bool = False  # create a Bragg peak mask instead
     static: bool = False
     """write the full boolean mask array (the format of mdx2 <= 1.0.5; slow and memory-intensive) instead of the
@@ -89,8 +90,8 @@ def run_mask_peaks(params):
         return peak_model_mask(MIdense.h, MIdense.k, MIdense.l, Symm, GP, sigma_cutoff)
 
     slices = list(IS.chunk_slice_iterator())
-    logger.info("Computing peak mask for {} image chunks (requested n_jobs: {})...", len(slices), nproc)
-    with Parallel(n_jobs=nproc, verbose=10) as parallel:
+    logger.info("Computing peak mask for {} image chunks...", len(slices))
+    with Parallel(n_jobs=resolve_nproc(nproc, limit=len(slices)), verbose=10) as parallel:
         log_parallel_backend(parallel)
         masklist = parallel(delayed(maskchunk)(sl) for sl in slices)
     logger.info("Mask computation completed")

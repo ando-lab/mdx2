@@ -18,6 +18,7 @@ from mdx2._import_kernels import OVERFLOW16, unpack_kernel
 from mdx2.command_line import log_parallel_backend, make_argument_parser, with_logging, with_parsing
 from mdx2.data import ImageSeries
 from mdx2.dxtbx_machinery import ImageSet
+from mdx2.parallel import resolve_nproc
 
 blosc.use_threads = False  # numcodecs: contextual Blosc calls, which release the GIL (and no Blosc-internal threads)
 
@@ -32,16 +33,18 @@ class Parameters:
     )
     outfile: str = "data.nxs"  # name of the output NeXus file
     logfile: str = "mdx2.import_data.log"  # name of the log file
-    nproc: int = 1  # number of parallel processes (or 1 for sequential, -1 for all CPUs, -N for all but N+1)
+    nproc: int = -1
+    """use at most N CPU cores (-1: all available): N // nthreads processes (at least 1), each with --nthreads
+    threads"""
     datastore: str = "datastore"  # folder for storing source datasets
     compression: str = field(default="blosc-lz4", choices=["blosc-lz4", "blosc-zstd", "gzip"])
     """datastore compression: blosc-lz4 (default; fast to read and write), blosc-zstd (~20% smaller, slower to
     write), gzip (gzip-1 + shuffle, as mdx2 <= 1.0.5). Blosc needs the hdf5plugin filters wherever the data is read."""
     nthreads: int = 4
-    """threads per process: decoding frames (Eiger NXmx: bitshuffle-LZ4 chunks decompressed outside HDF5; miniCBF:
-    byte-offset decoded outside dxtbx) and compressing + writing datastore chunks (Blosc codecs). Memory grows with
-    processes (--nproc: one batch buffer each), not with threads; 4 threads per process was fastest or close to it
-    for Eiger 16M and Pilatus 6M sweeps on 32 cores (8 processes x 4 threads)."""
+    """threads per process (at most --nproc): decoding frames (Eiger NXmx: bitshuffle-LZ4 chunks decompressed outside
+    HDF5; miniCBF: byte-offset decoded outside dxtbx) and compressing + writing datastore chunks (Blosc codecs).
+    Memory grows with processes (one batch buffer each), not with threads; 4 threads per process was fastest or close
+    to it for Eiger 16M and Pilatus 6M sweeps on 32 cores (--nproc 32: 8 processes x 4 threads)."""
     reader: str = field(default="auto", choices=["auto", "dxtbx"])
     """auto: read NXmx (e.g. Eiger) files directly with h5py and apply the dxtbx mask in numpy, ~2.5x faster (the first
     frame is checked against dxtbx; if it differs, dxtbx is used); other formats are read with dxtbx.
@@ -199,6 +202,14 @@ def import_batch(source, istart, istop, filename, datapath, compression=None, nt
     return T, W, (int(np.sum(big > OVERFLOW16 - 1)) if big is not None else noverflow)
 
 
+def process_plan(nproc, nthreads, nbatches):
+    """(processes, threads per process) for --nproc and --nthreads: at most nproc cores in all (resolve_nproc),
+    nthreads per process (fewer if nproc is smaller), at most one process per batch."""
+    ncores = resolve_nproc(nproc)
+    threads = max(1, min(nthreads, ncores))
+    return min(max(1, ncores // threads), max(1, nbatches)), threads
+
+
 def run_import_data(params):
     exptfile = params.expt
     chunks = params.chunks
@@ -262,18 +273,17 @@ def run_import_data(params):
         raise RuntimeError(f"Expected virtual dataset in {outfile}, but virtual dataset information is not available.")
 
     source = reader if reader is not None else iset
-    if params.nthreads > 1 and not source.concurrent:
-        logger.info(
-            "Frames are decoded in one thread per process (dxtbx); {} threads compress and write", params.nthreads
-        )
+    nprocesses, nthreads = process_plan(nproc, params.nthreads, len(slices))
+    if nthreads > 1 and not source.concurrent:
+        logger.info("Frames are decoded in one thread per process (dxtbx); {} threads compress and write", nthreads)
     logger.info(
-        "Writing {} image batches (requested n_jobs: {}, threads per job: {})...", len(slices), nproc, params.nthreads
+        "Writing {} image batches ({} processes x {} threads; --nproc {})...", len(slices), nprocesses, nthreads, nproc
     )
     t0 = time.perf_counter()
-    with Parallel(n_jobs=nproc, verbose=10) as parallel:
+    with Parallel(n_jobs=nprocesses, verbose=10) as parallel:
         log_parallel_backend(parallel)
         results = parallel(
-            delayed(import_batch)(source, sl.start, sl.stop, fn, vpath, params.compression, params.nthreads)
+            delayed(import_batch)(source, sl.start, sl.stop, fn, vpath, params.compression, nthreads)
             for sl, fn in zip(slices, files)
         )
     wall = time.perf_counter() - t0
