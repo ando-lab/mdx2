@@ -250,6 +250,7 @@ class HKLTable:
         fields = {
             k: array_field(v, k, column=True) if isinstance(v, np.ndarray) else v for k, v in self.__dict__.items()
         }
+        fields["ndiv"] = np.asarray(self.ndiv, dtype=np.int32)
         return NXgroup(name="hkl_table", **fields)
 
     @staticmethod

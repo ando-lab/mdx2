@@ -4,19 +4,20 @@ Reintegrate on a different grid, applying corrections, scaling, and merging symm
 
 import time
 from dataclasses import dataclass
-from typing import Literal, Optional, Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 from joblib import Parallel, delayed
 from loguru import logger
 from simple_parsing import field
 
-from mdx2 import profiling
+from mdx2 import profiling, schema
 from mdx2.command_line import log_parallel_backend, make_argument_parser, with_logging, with_parsing
 from mdx2.data import HKLGrid, HKLTable
 from mdx2.geometry import load_mask
 from mdx2.integration import MillerIndexRegion, bin_chunk, chunk_columns, log_timers
 from mdx2.io import (
+    copy_objects,
     loadobj,
     nxload,  # mask is too big to read all at once?
     saveobj,
@@ -48,7 +49,6 @@ class Parameters:
     compiled per-chunk binning, sums accumulated in the task; "reference": mdx2 <= 1.0.5 (one task per chunk; kept
     for one release)"""
     profile: bool = False  # log time per step, summed over the workers (fast engine)
-    output: Literal["counts", "intensity"] = "counts"  # counts or intensity
     outfile: str = "reintegrated.nxs"  # name of the output data
     logfile: str = "mdx2.reintegrate.log"  # name of the log file
 
@@ -110,13 +110,13 @@ def calc_corrections(
     -------
     HKLTable
         Modified table with:
-        - Added columns: scale, background_counts, multiplicity
+        - Added columns: exposure, background_counts, coverage
         - Removed columns: phi, iy, ix, seconds, s, op, pixels
         - Miller indices (h, k, l) converted to asymmetric unit
 
     Notes
     -----
-    The scale factor combines:
+    The exposure combines:
     - Exposure time (seconds)
     - Solid angle corrections (solid_angle * attenuation * polarization * efficiency)
     - Optional scaling models (absorption * scaling * detector)
@@ -136,7 +136,7 @@ def calc_corrections(
     solid_angle *= correction_factors["attenuation"]
     solid_angle *= correction_factors["polarization"]
     solid_angle *= correction_factors["efficiency"]
-    tab.multiplicity = tab.pixels * correction_factors["d3s"] * np.prod(tab.ndiv) / np.linalg.det(UB)
+    tab.coverage = tab.pixels * correction_factors["d3s"] * np.prod(tab.ndiv) / np.linalg.det(UB)
     with P.step("models"):
         b = scaling_model.interp(tab.phi) if scaling_model else 1.0
         a = absorption_model.interp(tab.ix, tab.iy, tab.phi) if absorption_model else 1.0
@@ -144,7 +144,7 @@ def calc_corrections(
         c = offset_model.interp(tab.s, tab.phi) if offset_model else 0.0
     with P.step("background"):
         bg_rate = background.interpolate(tab.phi, tab.iy, tab.ix) if background else 0.0
-    tab.scale = tab.seconds * solid_angle * a * b * d
+    tab.exposure = tab.seconds * solid_angle * a * b * d
     tab.background_counts = tab.seconds * (bg_rate + c * a * d * solid_angle)
     with P.step("to_asu"):
         tab = tab.to_asu(symmetry)
@@ -158,7 +158,7 @@ def reintegrate_chunk(
 ):  # fmt: skip
     """Work done for one image chunk (slices sl): read, index (with the mask), bin, corrections.
 
-    Returns an HKLTable on the subdivided grid (asymmetric unit) with counts, pixels-weighted multiplicity, scale
+    Returns an HKLTable on the subdivided grid (asymmetric unit) with counts, coverage (voxel volumes), exposure
     and background_counts, or None if no pixel was integrated. Steps are recorded by mdx2.profiling when enabled.
     """
     P = profiling.PROFILER
@@ -212,7 +212,7 @@ def reintegrate_column(
         return None, timer
     t0 = time.perf_counter()
     tab = HKLTable.concatenate(tabs).bin(
-        column_names=["counts", "background_counts", "scale", "multiplicity"], count_name=None
+        column_names=["counts", "background_counts", "exposure", "coverage"], count_name=None
     )
     tab.h = tab.h.astype(np.float32)
     tab.k = tab.k.astype(np.float32)
@@ -273,8 +273,8 @@ def run_reintegrate(params):
         data_arrays = {
             "counts": np.zeros(array_size, dtype=np.uint32),
             "background_counts": np.zeros(array_size, dtype=np.float32),
-            "scale": np.zeros(array_size, dtype=np.float32),
-            "multiplicity": np.zeros(array_size, dtype=np.float32),
+            "exposure": np.zeros(array_size, dtype=np.float32),
+            "coverage": np.zeros(array_size, dtype=np.float32),
         }
         return HKLGrid(data_arrays, ndiv=params.subdivide, ori=array_ori)
 
@@ -357,21 +357,28 @@ def run_reintegrate(params):
     hkl_table.l = hkl_table.l.astype(np.float32)
     logger.info("Reflections in output: {}", len(hkl_table))
 
-    if params.output == "intensity":
-        logger.info("Computing intensities from counts...")
-        zero_scale_mask = hkl_table.scale == 0
-        if np.any(zero_scale_mask):
-            logger.warning("Found {} voxels with zero scale; intensity will be inf/nan", np.sum(zero_scale_mask))
-        hkl_table.intensity = (hkl_table.counts - hkl_table.background_counts) / hkl_table.scale
-        hkl_table.intensity_error = np.sqrt(hkl_table.counts) / hkl_table.scale
-        del hkl_table.counts, hkl_table.background_counts, hkl_table.scale
-        hkl_table.intensity = hkl_table.intensity.astype(np.float32)
-        hkl_table.intensity_error = hkl_table.intensity_error.astype(np.float32)
+    # the merged-table layout of mdx2.merge: intensity = (counts - background_counts) / exposure, and the error of
+    # the count sum, sqrt(max(counts, background_counts)) / exposure (no counts: the error of the background)
+    logger.info("Computing intensities from counts...")
+    counts = hkl_table.counts.astype(np.float64)
+    bkg = hkl_table.background_counts.astype(np.float64)
+    expo = hkl_table.exposure.astype(np.float64)
+    observed = expo > 0
+    if not np.all(observed):
+        logger.warning("Found {} voxels with zero exposure; their intensity is NaN", np.sum(~observed))
+    var = np.maximum(counts, bkg)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        intensity = np.where(observed, (counts - bkg) / expo, np.nan)
+        intensity_error = np.where(observed & (var > 0), np.sqrt(var) / expo, np.nan)
+    hkl_table.intensity = intensity.astype(np.float32)
+    hkl_table.intensity_error = intensity_error.astype(np.float32)
+    schema.conform(hkl_table, "merged")
 
     P.add("to table + intensity", clock() - t_tab)
     t_save = clock()
     logger.info("Saving reintegrated data to {}...", params.outfile)
-    saveobj(hkl_table, params.outfile, name="hkl_table", append=False)
+    saveobj(hkl_table, params.outfile, name="hkl_table", append=False, kind="merged")
+    copy_objects(params.outfile, [params.geom])  # crystal and symmetry, so the file can be read on its own
     P.add("save", clock() - t_save)
     P.summary()
     logger.info("Reintegration completed successfully")

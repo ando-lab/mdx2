@@ -9,7 +9,7 @@ from mdx2.command_line.correct import Parameters, run_correct
 from mdx2.command_line.integrate import Parameters as IntParams
 from mdx2.command_line.integrate import run_integrate
 from mdx2.geometry import Corrections, GridData, Symmetry
-from mdx2.io import loadobj, saveobj
+from mdx2.io import has_object, loadobj, saveobj
 
 from .test_peak_mask import make_masks, write_sweep
 
@@ -31,17 +31,17 @@ def integrated(tmp_path_factory):
 
 
 @pytest.mark.parametrize("background", [True, False])
-@pytest.mark.parametrize("p1,lorentz", [(False, False), (True, True)])
+@pytest.mark.parametrize("lorentz", [False, True])
 @pytest.mark.parametrize("nthreads", [1, 3])
-def test_engines_identical(integrated, monkeypatch, background, p1, lorentz, nthreads):
+def test_engines_identical(integrated, monkeypatch, background, lorentz, nthreads):
     tmp_path, geom, hkl, bg = integrated
     monkeypatch.setattr(correct_cmd, "BLOCK_ROWS", 97)  # many small blocks
     tables = {}
     for engine in ("reference", "fast"):
-        out = str(tmp_path / f"corrected_{engine}_{background}_{p1}_{nthreads}.nxs")
+        out = str(tmp_path / f"corrected_{engine}_{background}_{lorentz}_{nthreads}.nxs")
         run_correct(
             Parameters(
-                geom=geom, hkl=hkl, background=bg if background else None, p1=p1, lorentz=lorentz,
+                geom=geom, hkl=hkl, background=bg if background else None, lorentz=lorentz,
                 engine=engine, nthreads=nthreads, outfile=out,
             )
         )  # fmt: skip
@@ -104,3 +104,14 @@ def test_to_asu_matches_reference():
             for x, y in zip(new, ref):
                 assert x.dtype == y.dtype and x.shape == y.shape
                 np.testing.assert_array_equal(x, y)
+
+
+@pytest.mark.parametrize("engine", ["fast", "reference"])
+def test_crystal_and_symmetry_carried(integrated, engine):
+    """integrate and correct copy crystal and symmetry from the geometry file."""
+    tmp_path, geom, hkl, bg = integrated
+    assert has_object(hkl, "crystal") and has_object(hkl, "symmetry")
+    out = str(tmp_path / f"carry_{engine}.nxs")
+    run_correct(Parameters(geom=geom, hkl=hkl, outfile=out, engine=engine))
+    assert has_object(out, "crystal") and has_object(out, "symmetry")
+    np.testing.assert_array_equal(loadobj(out, "crystal").unit_cell, loadobj(geom, "crystal").unit_cell)

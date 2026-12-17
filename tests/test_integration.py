@@ -10,7 +10,8 @@ from mdx2.command_line.reintegrate import Parameters as ReintParams
 from mdx2.command_line.reintegrate import run_reintegrate
 from mdx2.geometry import load_mask
 from mdx2.integration import MillerIndexRegion, bin_chunk, chunk_columns
-from mdx2.io import loadobj
+from mdx2.io import has_object, loadobj, object_kind
+from mdx2.schema import validate
 
 from .test_peak_mask import make_masks, write_sweep
 
@@ -48,17 +49,25 @@ def test_bin_chunk_matches_index_bin(sweep):
                     np.testing.assert_array_equal(a, b, err_msg=f"{name} {ndiv} {c}")
 
 
-@pytest.mark.parametrize("output", ["counts", "intensity"])
-def test_reintegrate_engines(sweep, output):
+def test_reintegrate_engines(sweep):
     tmp_path, geom, dat, pk = sweep
     _, fd = make_masks(tmp_path, geom, dat, pk)
     tabs = {}
     for engine in ("reference", "fast"):
         out = str(tmp_path / f"reint_{engine}.nxs")
-        run_reintegrate(ReintParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), output=output, outfile=out,
-                                    engine=engine))  # fmt: skip
+        run_reintegrate(ReintParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), outfile=out, engine=engine))
         tabs[engine] = loadobj(out, "hkl_table")
+        assert object_kind(out, "hkl_table") == "merged"
+        assert has_object(out, "crystal") and has_object(out, "symmetry")
     a, b = tabs["reference"], tabs["fast"]
+    # the merged-table layout of mdx2.merge (2.0): intensity and its error from the count sums
+    validate(b, "merged")
+    ok = b.exposure > 0
+    c, bk, e = (getattr(b, n)[ok].astype(np.float64) for n in ("counts", "background_counts", "exposure"))
+    np.testing.assert_allclose(b.intensity[ok], (c - bk) / e, rtol=1e-5)
+    var = np.maximum(c, bk)  # no counts and no background: no error estimate (NaN), as in mdx2.merge
+    np.testing.assert_allclose(b.intensity_error[ok], np.where(var > 0, np.sqrt(var) / e, np.nan), rtol=1e-5)
+    assert np.isfinite(b.intensity_error[ok & (b.counts == 0) & (b.background_counts > 0)]).all()
     assert len(a) == len(b) > 0
     for c in ["h", "k", "l"] + sorted(a._data_keys):
         x, y = getattr(a, c), getattr(b, c)
@@ -76,8 +85,8 @@ def test_reintegrate_reproducible(sweep, engine):
     tabs = []
     for nproc in (1, 3):
         out = str(tmp_path / f"reint_{engine}_{nproc}.nxs")
-        run_reintegrate(ReintParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), output="intensity", outfile=out,
-                                    engine=engine, nproc=nproc))  # fmt: skip
+        run_reintegrate(ReintParams(geom=geom, data=dat, mask=fd, subdivide=(2, 2, 2), outfile=out, engine=engine,
+                                    nproc=nproc))  # fmt: skip
         tabs.append(loadobj(out, "hkl_table"))
     a, b = tabs
     assert len(a) == len(b) > 0

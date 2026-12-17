@@ -14,9 +14,10 @@ from mdx2.command_line.scale import run_scale
 from mdx2.data import HKLTable
 from mdx2.dxtbx_machinery import calc_zeta
 from mdx2.geometry import Corrections
-from mdx2.io import loadobj, saveobj
+from mdx2.io import loadobj, object_kind, saveobj
 from mdx2.scaling import BatchModelRefiner, ScaledData
 from mdx2.scaling_io import bragg_partials, poisson_columns
+from mdx2.schema import validate
 
 
 def synthetic(n_groups=600, mean_I=50.0, seed=0, max_voxels=6, max_pieces=4, offset=0.0):
@@ -353,11 +354,19 @@ def test_scale_and_merge_commands(tmp_path):
     merged = str(tmp_path / "merged.nxs")
     run_merge(MergeParams(hkl=[hkl_file], scale=[scales], outfile=merged, outlier=5.0, nproc=2))
     out = loadobj(merged, "hkl_table")
-    for c in ("n_voxels", "n_high", "n_low", "intensity_all", "intensity_error_all", "chi2_all", "chi2", "n_slivers",
-              "coverage"):  # fmt: skip
+    for c in ("n_transits", "n_high", "n_low", "intensity_all", "intensity_error_all", "chi2_all", "chi2", "n_slivers",
+              "coverage", "counts", "background_counts", "exposure", "n_observations"):  # fmt: skip
         assert c in out._data_keys, c
+    assert object_kind(merged, "hkl_table") == "merged"
+    validate(out, "merged")
+    # the count sums reproduce the merged intensity and its error
+    ok = np.isfinite(out.intensity)
+    c, b, e = (getattr(out, n)[ok].astype(np.float64) for n in ("counts", "background_counts", "exposure"))
+    np.testing.assert_allclose((c - b) / e, out.intensity[ok], rtol=1e-4, atol=1e-6 * np.abs(out.intensity).max())
+    np.testing.assert_allclose(np.sqrt(np.maximum(c, b)) / e, out.intensity_error[ok], rtol=1e-4)
+    assert np.all(out.n_observations >= out.n_transits)
     assert not out.n_slivers.any()  # every voxel has coverage >= 0.4 (write_tables), above the default 0.2
-    one = out.n_voxels == 1
+    one = out.n_transits == 1
     assert one.any() and np.isnan(out.chi2[one]).all()
     clean = (out.n_high + out.n_low) == 0
     np.testing.assert_array_equal(out.intensity[clean], out.intensity_all[clean])

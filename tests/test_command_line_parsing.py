@@ -790,7 +790,6 @@ def test_scale_parse_arguments(args, expected, raises):
                 "efficiency": True,
                 "polarization": True,
                 "lorentz": False,
-                "p1": False,
                 "outfile": "corrected.nxs",
             },
             None,
@@ -811,7 +810,6 @@ def test_scale_parse_arguments(args, expected, raises):
                 "efficiency": True,
                 "polarization": True,
                 "lorentz": False,
-                "p1": False,
                 "outfile": "corrected.nxs",
             },
             None,
@@ -824,8 +822,6 @@ def test_scale_parse_arguments(args, expected, raises):
                 "--background",
                 "background.nxs",
                 "--lorentz",
-                "True",
-                "--p1",
                 "True",
                 "--attenuation",
                 "False",
@@ -840,10 +836,15 @@ def test_scale_parse_arguments(args, expected, raises):
                 "efficiency": True,
                 "polarization": True,
                 "lorentz": True,
-                "p1": True,
                 "outfile": "corrected.nxs",
             },
             None,
+        ),
+        # --p1 was removed in 2.0
+        (
+            ["geom.nxs", "integrated.nxs", "--p1", "True"],
+            None,
+            SystemExit,
         ),
         # Missing required argument
         (
@@ -867,7 +868,6 @@ def test_correct_parse_arguments(args, expected, raises):
         assert params.efficiency == expected["efficiency"]
         assert params.polarization == expected["polarization"]
         assert params.lorentz == expected["lorentz"]
-        assert params.p1 == expected["p1"]
         assert params.outfile == expected["outfile"]
 
 
@@ -889,8 +889,6 @@ def test_correct_parse_arguments(args, expected, raises):
                 "2",
                 "2",
                 "2",
-                "--output",
-                "counts",
                 "--outfile",
                 "reintegrated.nxs",
                 "--nproc",
@@ -903,7 +901,6 @@ def test_correct_parse_arguments(args, expected, raises):
                 "scale": "scales.nxs",
                 "background": "background.nxs",
                 "subdivide": (2, 2, 2),
-                "output": "counts",
                 "outfile": "reintegrated.nxs",
                 "nproc": 4,
             },
@@ -934,7 +931,6 @@ def test_correct_parse_arguments(args, expected, raises):
                 "scale": "scales.nxs",
                 "background": None,
                 "subdivide": (2, 2, 2),
-                "output": "counts",
                 "outfile": "reintegrated.nxs",
                 "nproc": 4,
             },
@@ -965,7 +961,6 @@ def test_correct_parse_arguments(args, expected, raises):
                 "scale": "scales.nxs",
                 "background": "background.nxs",
                 "subdivide": (2, 2, 2),
-                "output": "counts",
                 "outfile": "reintegrated.nxs",
                 "nproc": 4,
             },
@@ -992,11 +987,16 @@ def test_correct_parse_arguments(args, expected, raises):
                 "scale": None,
                 "background": None,
                 "subdivide": (2, 2, 2),
-                "output": "counts",
                 "outfile": "reintegrated.nxs",
                 "nproc": 4,
             },
             None,
+        ),
+        # --output was removed in 2.0 (reintegrate always writes counts and intensity)
+        (
+            ["geom.nxs", "data.nxs", "--output", "counts"],
+            None,
+            SystemExit,
         ),
         # Missing required argument
         (
@@ -1031,7 +1031,6 @@ def test_reintegrate_parse_arguments(args, expected, raises):
         assert params.scale == expected["scale"]
         assert params.background == expected["background"]
         assert tuple(params.subdivide) == expected["subdivide"]
-        assert params.output == expected["output"]
         assert params.outfile == expected["outfile"]
         assert params.nproc == expected["nproc"]
 

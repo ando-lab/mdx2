@@ -101,7 +101,7 @@ class Parameters:
     """shortcut for --scaling.enable True --offset.enable True --detector.enable True --absorption.enable True"""
     statistics: str = "poisson"
     """"poisson" (default; needs the counts written by mdx2.correct >= 2.0: merging sums counts, fits weight
-    observations by their predicted counts, and two-sided outlier rejection compares whole voxels, each voxel's
+    observations by their predicted counts, and two-sided outlier rejection compares whole transits, each transit's
     observations summed) or "gaussian" (mdx2 <= 1.0.5: inverse-variance weights from the observed errors; always used
     by the reference engine)"""
     partiality_cutoff: float = 0.8
@@ -109,9 +109,9 @@ class Parameters:
     (rs_volume) is less than this fraction of a voxel's volume: partial observations of a Bragg peak's halo, mainly
     near the rotation axis, where a transit is split into several observations. They are still merged. 0: keep all"""
     coverage_min: float = 0.2
-    """Poisson only: mask voxels (one transit: op, batch and direction through the Ewald sphere) whose observations
-    together sample less than this fraction of a voxel's reciprocal-space volume: slivers clipped by a module gap or
-    the detector edge, or grazed near the rotation axis. 0: keep all"""
+    """Poisson only: mask transits (a voxel's observations with the same op, batch and direction through the Ewald
+    sphere) that together sample less than this fraction of a voxel's reciprocal-space volume: slivers clipped by a
+    module gap or the detector edge, or grazed near the rotation axis. 0: keep all"""
 
     def __post_init__(self):
         """Validate and process parameters after initialization"""
@@ -196,7 +196,7 @@ def mask_outliers(MR, outlier, method="legacy"):
         o = MR.data.last_outliers
         if o.get("unit") == "voxels":
             logger.info(
-                "    Removed {} observations in {} outlier voxels (|leave-one-out residual| >{} sigma; {} high, "
+                "    Removed {} observations in {} outlier transits (|leave-one-out residual| >{} sigma; {} high, "
                 "{} low)",
                 nout, o["high"] + o["low"], outlier, o["high"], o["low"],
             )  # fmt: skip
@@ -361,7 +361,7 @@ def load_data_for_scaling(*hkl_files, engine="fast", statistics="gaussian", part
             **extra,
         )
     if engine != "reference" and statistics == "poisson":
-        logger.info("Poisson statistics: {} voxels", S.nvoxels)
+        logger.info("Poisson statistics: {} transits", S.nvoxels)
         log_slivers(logger, S, coverage_min)
 
     with P.step("mask_singletons"):
