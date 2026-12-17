@@ -89,8 +89,8 @@ def write_sweep(tmp_path, chunks=None):
         efficiency=0.95 * ones,
         attenuation=0.9 * ones,
         polarization=1 - 0.0005 * CY,
-        inverse_lorentz=0.5 * ones,
         d3s=1e-7 * ones,
+        zeta=0.02 * (CY - 30.0),  # entering (< 0) above row 30
     )
     saveobj(corr, geom, name="corrections", append=True)
     saveobj(ims, dat, name="image_series", append=False)

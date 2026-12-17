@@ -136,7 +136,13 @@ def test_merge_matches_reference(tmp_path, opts, nthreads):
     hkl_files, scale_files = write_inputs(tmp_path)
     outfile = str(tmp_path / "merged.nxs")
     params = Parameters(
-        hkl=hkl_files, scale=scale_files, outfile=outfile, nproc=nthreads or -1, outlier_method="legacy", **opts
+        hkl=hkl_files,
+        scale=scale_files,
+        outfile=outfile,
+        nproc=nthreads or -1,
+        outlier_method="legacy",
+        statistics="gaussian",
+        **opts,
     )
     np.random.seed(7)
     (h, k, l), ref = reference_merge(params)
@@ -169,6 +175,6 @@ def test_merge_two_sided_outliers(tmp_path, monkeypatch):
     for cap in (100, 1):
         monkeypatch.setattr(merge_cli, "MAX_OUTLIER_ROUNDS", cap)
         out = str(tmp_path / f"merged_{cap}.nxs")
-        run_merge(Parameters(hkl=hkl_files, scale=scale_files, outfile=out, outlier=3.0))
+        run_merge(Parameters(hkl=hkl_files, scale=scale_files, outfile=out, outlier=3.0, statistics="gaussian"))
         counts[cap] = loadobj(out, "hkl_table").count.sum()
     assert counts[100] < counts[1]  # more rounds, more outliers removed

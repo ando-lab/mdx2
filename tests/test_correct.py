@@ -8,7 +8,7 @@ import mdx2.command_line.correct as correct_cmd
 from mdx2.command_line.correct import Parameters, run_correct
 from mdx2.command_line.integrate import Parameters as IntParams
 from mdx2.command_line.integrate import run_integrate
-from mdx2.geometry import GridData, Symmetry
+from mdx2.geometry import Corrections, GridData, Symmetry
 from mdx2.io import loadobj, saveobj
 
 from .test_peak_mask import make_masks, write_sweep
@@ -54,6 +54,38 @@ def test_engines_identical(integrated, monkeypatch, background, p1, lorentz, nth
             w = getattr(b, c)
             assert v.dtype == w.dtype, c
             np.testing.assert_array_equal(v, w, err_msg=c)
+
+
+@pytest.mark.parametrize("lorentz", [False, True])
+def test_counts_columns_reproduce_intensities(integrated, lorentz):
+    """intensity = (counts - background_counts) / exposure and intensity_error = sqrt(counts) / exposure."""
+    tmp_path, geom, hkl, bg = integrated
+    out = str(tmp_path / f"corrected_counts_{lorentz}.nxs")
+    run_correct(Parameters(geom=geom, hkl=hkl, background=bg, lorentz=lorentz, outfile=out))
+    t = loadobj(out, "hkl_table")
+    c, b, e = (np.asarray(getattr(t, n), dtype=np.float64) for n in ("counts", "background_counts", "exposure"))
+    assert (e > 0).all() and (b > 0).any()
+    np.testing.assert_allclose(t.intensity, (c - b) / e, rtol=2e-5, atol=1e-6 * np.abs(t.intensity).max())
+    np.testing.assert_allclose(t.intensity_error, np.sqrt(c) / e, rtol=2e-5)
+    np.testing.assert_array_equal(c, loadobj(hkl, "hkl_table").counts.astype(np.float32))
+
+
+def test_zeta_column_and_old_geometry(integrated):
+    """correct writes the interpolated signed zeta; a geometry file without a zeta map (mdx2 < 2.0) is refused."""
+    tmp_path, geom, hkl, bg = integrated
+    out = str(tmp_path / "corrected_zeta.nxs")
+    run_correct(Parameters(geom=geom, hkl=hkl, outfile=out))
+    t = loadobj(out, "hkl_table")
+    corr = loadobj(geom, "corrections")
+    np.testing.assert_allclose(t.zeta, corr.interpolate(t.iy, t.ix)["zeta"], rtol=1e-6, atol=1e-7)
+    assert (t.zeta < 0).any() and (t.zeta > 0).any()
+    kw = {k: getattr(corr, k) for k in corr._data_keys if k != "zeta"}
+    old = str(tmp_path / "old_geometry.nxs")
+    saveobj(Corrections(corr.iy, corr.ix, **kw), old, name="corrections", append=False)
+    assert loadobj(old, "corrections").zeta is None
+    for engine in ("fast", "reference"):
+        with pytest.raises(ValueError, match="rerun mdx2.import_geometry"):
+            run_correct(Parameters(geom=old, hkl=hkl, outfile=str(tmp_path / "x.nxs"), engine=engine))
 
 
 def test_to_asu_matches_reference():

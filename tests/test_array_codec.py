@@ -78,7 +78,7 @@ def test_grids_keep_their_chunking(tmp_path, kind):
     if kind == "miller_index":
         obj = MillerIndex(np.arange(30.0), np.arange(40.0), np.arange(50.0), *(rng.random(shape) for _ in range(3)))
     elif kind == "corrections":
-        names = ("solid_angle", "efficiency", "attenuation", "polarization", "inverse_lorentz", "d3s")
+        names = ("solid_angle", "efficiency", "attenuation", "polarization", "d3s", "zeta")
         maps = {k: rng.random((120, 100)) for k in names}
         obj = Corrections(np.arange(120.0), np.arange(100.0), **maps)
     else:

@@ -321,3 +321,198 @@ def k_outliers_loo(gstart, order, mask, I, sigma, scale, offset, nsigma, max_rou
                 nhigh[h] += 1
             else:
                 nlow[h] += 1
+
+
+# ---- Poisson statistics (observations with counts) -----------------------------------------------------------------
+# Observation i: counts C_i ~ Poisson(mu_i), mu_i = E_i (Im + offset_i) + bkg_i with E_i = scale_i * exposure_i (counts
+# per unit merged intensity) and bkg_i = background_counts_i; its scaled value x_i = (C_i - bkg_i)/E_i - offset_i is the
+# same as I_i/scale_i - offset_i. Count sums: Im = sum(C - bkg - E offset) / sum(E). Where counts serve as Poisson
+# variances they are floored at the counts expected without signal, K = bkg + E offset (the background's variance): a
+# group or observation with no counts gets the error of its background, not zero. With K = 0 as well there is no
+# variance: merged sigma NaN, fit weight 0, the voxel left out of the test and of chi2.
+
+
+@nb.njit(parallel=True, cache=True, error_model="numpy")
+def k_merge_counts(gstart, order, mask, C, bkg, expo, scale, offset, Im, sigm, counts):
+    """Count-sum merge per group: Im = sum(C - bkg - E offset) / sum(E), sigma = sqrt(max(sum C, K)) / sum(E) with
+    K = sum(bkg + E offset) (sum C is the sum of the predicted counts at Im; K, at no signal), counts = observations
+    used. NaN for empty groups; sigma NaN if sum C and K are both 0."""
+    G = gstart.size - 1
+    for h in nb.prange(G):
+        num = 0.0
+        den = 0.0
+        sc_ = 0.0
+        k_ = 0.0
+        m = 0
+        for t in range(gstart[h], gstart[h + 1]):
+            i = order[t]
+            if not mask[i]:
+                E = scale[i] * np.float64(expo[i])
+                ci = np.float64(C[i])
+                ki = np.float64(bkg[i]) + E * offset[i]
+                num += ci - ki
+                den += E
+                sc_ += ci
+                k_ += ki
+                m += 1
+        counts[h] = m
+        if m > 0 and den > 0.0:
+            Im[h] = num / den
+            v = max(sc_, k_)
+            sigm[h] = math.sqrt(v) / den if v > 0.0 else np.nan
+        else:
+            Im[h] = np.nan
+            sigm[h] = np.nan
+
+
+@nb.njit(parallel=True, cache=True, error_model="numpy")
+def k_sigma_pred(mask, ih, Im, bkg, expo, scale, offset, out, nchunk):
+    """Standard error of each observation's intensity I = (C - bkg)/exposure from its predicted counts (IRLS weights
+    of a Poisson fit): sigma = sqrt(max(mu, K)) / exposure, mu = E (Im + offset) + bkg, K = E offset + bkg (no signal);
+    inf (weight 0) if both are 0 or Im is NaN. Masked: 1 (unused)."""
+    n = out.size
+    for c in nb.prange(nchunk):
+        for i in range(n * c // nchunk, n * (c + 1) // nchunk):
+            if mask[i]:
+                out[i] = 1.0
+                continue
+            ex = np.float64(expo[i])
+            E = scale[i] * ex
+            k = E * offset[i] + np.float64(bkg[i])
+            mu = E * Im[ih[i]] + k
+            if not (mu > k):  # also NaN
+                mu = k
+            out[i] = math.sqrt(mu) / ex if mu > 0.0 else np.inf
+
+
+@nb.njit(inline="always")
+def _voxel_sums(v, vstart, vorder, mask, C, bkg, expo, scale, offset):
+    """Sums over voxel v's unmasked observations: counts, known counts (bkg + E offset), E, and how many."""
+    c_ = 0.0
+    k_ = 0.0
+    e_ = 0.0
+    m = 0
+    for t in range(vstart[v], vstart[v + 1]):
+        i = vorder[t]
+        if not mask[i]:
+            E = scale[i] * np.float64(expo[i])
+            c_ += np.float64(C[i])
+            k_ += np.float64(bkg[i]) + E * offset[i]
+            e_ += E
+            m += 1
+    return c_, k_, e_, m
+
+
+@nb.njit(parallel=True, cache=True, error_model="numpy")
+def k_outliers_voxel(
+    gvstart, vstart, vorder, mask, C, bkg, expo, scale, offset, nsigma, max_rounds, nhigh, nlow, nrounds, capped
+):
+    """Two-sided leave-one-out outlier rejection across the voxels of each group, in count space.
+
+    Each voxel's unmasked observations are summed (counts Cv, known counts Kv = sum(bkg + E offset), Ev = sum E). Per
+    group and round, voxel v against the count sum of the others: Im_-v = (C_-v - K_-v)/E_-v, predicted counts
+    mu_v = Ev Im_-v + Kv, residual r_v = (Cv - mu_v) / sqrt(max(mu_v, Kv) + Ev^2 max(C_-v, K_-v) / E_-v^2). The
+    voxel with the largest |r_v| has all its observations masked if |r_v| > nsigma; in a group of two voxels both are
+    masked. Repeated within the group until none (at most max_rounds rounds), as k_outliers_loo. Per group: voxels
+    masked above (nhigh) / below (nlow) the others, rounds that masked something, capped = 1 if an outlier remains.
+    """
+    G = gvstart.size - 1
+    for h in nb.prange(G):
+        v0, v1 = gvstart[h], gvstart[h + 1]
+        nhigh[h] = 0
+        nlow[h] = 0
+        nrounds[h] = 0
+        capped[h] = 0
+        nv = v1 - v0
+        if nv < 2:
+            continue
+        cv = np.empty(nv)
+        kv = np.empty(nv)
+        ev = np.empty(nv)
+        alive = np.empty(nv, np.bool_)
+        for j in range(nv):
+            c_, k_, e_, m = _voxel_sums(v0 + j, vstart, vorder, mask, C, bkg, expo, scale, offset)
+            cv[j] = c_
+            kv[j] = k_
+            ev[j] = e_
+            alive[j] = m > 0 and e_ > 0.0
+        for rnd in range(max_rounds + 1):
+            Ct = 0.0
+            Kt = 0.0
+            Et = 0.0
+            m = 0
+            for j in range(nv):
+                if alive[j]:
+                    Ct += cv[j]
+                    Kt += kv[j]
+                    Et += ev[j]
+                    m += 1
+            if m < 2:
+                break
+            worst = -1
+            rmax = 0.0
+            rsign = 0.0
+            for j in range(nv):
+                if not alive[j]:
+                    continue
+                Eo = Et - ev[j]
+                if not (Eo > 0.0):
+                    continue
+                Co = Ct - cv[j]
+                Ko = Kt - kv[j]
+                mu = ev[j] * (Co - Ko) / Eo + kv[j]
+                var = max(mu, kv[j]) + ev[j] * ev[j] * max(Co, Ko) / (Eo * Eo)
+                if not (var > 0.0):
+                    continue
+                r = (cv[j] - mu) / math.sqrt(var)
+                if abs(r) > rmax:
+                    rmax = abs(r)
+                    rsign = r
+                    worst = j
+            if worst < 0 or not (rmax > nsigma):
+                break
+            if rnd == max_rounds:
+                capped[h] = 1
+                break
+            nrounds[h] += 1
+            if m == 2:  # equal and opposite: both
+                for j in range(nv):
+                    if alive[j]:
+                        alive[j] = False
+                        for t in range(vstart[v0 + j], vstart[v0 + j + 1]):
+                            mask[vorder[t]] = True
+                nhigh[h] += 1
+                nlow[h] += 1
+                break
+            alive[worst] = False
+            for t in range(vstart[v0 + worst], vstart[v0 + worst + 1]):
+                mask[vorder[t]] = True
+            if rsign > 0:
+                nhigh[h] += 1
+            else:
+                nlow[h] += 1
+
+
+@nb.njit(parallel=True, cache=True, error_model="numpy")
+def k_voxel_stats(gvstart, vstart, vorder, mask, C, bkg, expo, scale, offset, Im, nvox, chi2):
+    """Per group: voxels with unmasked observations (nvox) and the reduced Pearson chi-squared of their counts about
+    the group's merged value Im, sum_v (Cv - mu_v)^2 / max(mu_v, Kv) / (n - 1), mu_v = Ev Im + Kv, over the n voxels
+    with a positive variance (NaN if n < 2 or Im is NaN)."""
+    G = gvstart.size - 1
+    for h in nb.prange(G):
+        n = 0
+        nx = 0
+        x2 = 0.0
+        im = Im[h]
+        for v in range(gvstart[h], gvstart[h + 1]):
+            c_, k_, e_, m = _voxel_sums(v, vstart, vorder, mask, C, bkg, expo, scale, offset)
+            if m == 0:
+                continue
+            n += 1
+            mu = e_ * im + k_
+            var = max(mu, k_)
+            if var > 0.0:
+                x2 += (c_ - mu) ** 2 / var
+                nx += 1
+        nvox[h] = n
+        chi2[h] = x2 / (nx - 1) if nx > 1 and not math.isnan(im) else np.nan

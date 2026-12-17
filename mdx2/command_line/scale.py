@@ -14,6 +14,7 @@ from mdx2 import profiling
 from mdx2.command_line import make_argument_parser, with_logging, with_parsing
 from mdx2.data import HKLTable
 from mdx2.io import loadobj, saveobj
+from mdx2.scaling_io import bragg_partials, log_slivers, poisson_columns
 
 
 @dataclass
@@ -98,6 +99,19 @@ class Parameters:
     profile_file: Optional[str] = None  # write wall time and memory per step to this file (JSON lines)
     mca2020: bool = False
     """shortcut for --scaling.enable True --offset.enable True --detector.enable True --absorption.enable True"""
+    statistics: str = "poisson"
+    """"poisson" (default; needs the counts written by mdx2.correct >= 2.0: merging sums counts, fits weight
+    observations by their predicted counts, and two-sided outlier rejection compares whole voxels, each voxel's
+    observations summed) or "gaussian" (mdx2 <= 1.0.5: inverse-variance weights from the observed errors; always used
+    by the reference engine)"""
+    partiality_cutoff: float = 0.8
+    """leave Bragg-centred observations (integer h, k, l) out of the fits if the reciprocal-space volume they sample
+    (rs_volume) is less than this fraction of a voxel's volume: partial observations of a Bragg peak's halo, mainly
+    near the rotation axis, where a transit is split into several observations. They are still merged. 0: keep all"""
+    coverage_min: float = 0.2
+    """Poisson only: mask voxels (one transit: op, batch and direction through the Ewald sphere) whose observations
+    together sample less than this fraction of a voxel's reciprocal-space volume: slivers clipped by a module gap or
+    the detector edge, or grazed near the rotation axis. 0: keep all"""
 
     def __post_init__(self):
         """Validate and process parameters after initialization"""
@@ -115,6 +129,14 @@ class Parameters:
             raise ValueError(f"Unknown engine {self.engine!r} (use 'fast' or 'reference')")
         if self.outlier_method not in ("two_sided", "legacy"):
             raise ValueError(f"Unknown outlier_method {self.outlier_method!r} (use 'two_sided' or 'legacy')")
+        if self.statistics not in ("poisson", "gaussian"):
+            raise ValueError(f"Unknown statistics {self.statistics!r} (use 'poisson' or 'gaussian')")
+        if self.statistics == "poisson" and self.outlier_method == "legacy" and self.engine == "fast":
+            raise ValueError("outlier_method 'legacy' needs --statistics gaussian")
+        if self.coverage_min < 0:
+            raise ValueError(f"coverage_min must be >= 0, got {self.coverage_min}")
+        if self.partiality_cutoff < 0:
+            raise ValueError(f"partiality_cutoff must be >= 0, got {self.partiality_cutoff}")
         if len(self.hkl) != len(set(self.hkl)):
             raise ValueError("Duplicate input files are not allowed")
 
@@ -172,13 +194,20 @@ def mask_outliers(MR, outlier, method="legacy"):
     else:
         nout = MR.data.mask_outliers(None, outlier, method=method)
         o = MR.data.last_outliers
-        logger.info(
-            "    Removed {} outliers (|leave-one-out residual| >{} sigma; {} high, {} low)",
-            nout,
-            outlier,
-            o["high"],
-            o["low"],
-        )
+        if o.get("unit") == "voxels":
+            logger.info(
+                "    Removed {} observations in {} outlier voxels (|leave-one-out residual| >{} sigma; {} high, "
+                "{} low)",
+                nout, o["high"] + o["low"], outlier, o["high"], o["low"],
+            )  # fmt: skip
+        else:
+            logger.info(
+                "    Removed {} outliers (|leave-one-out residual| >{} sigma; {} high, {} low)",
+                nout,
+                outlier,
+                o["high"],
+                o["low"],
+            )
 
 
 def refine_offset_model(MR, offset_params):
@@ -285,7 +314,7 @@ def refine_absorption_model(MR, absorption_params):
         old_x2 = x2
 
 
-def load_data_for_scaling(*hkl_files, engine="fast"):
+def load_data_for_scaling(*hkl_files, engine="fast", statistics="gaussian", partiality_cutoff=0.0, coverage_min=0.0):
     """Load hkl tables (one batch per file), group symmetry-equivalent observations, mask singletons."""
     P = profiling.PROFILER
     tabs = []
@@ -308,6 +337,17 @@ def load_data_for_scaling(*hkl_files, engine="fast"):
         from mdx2.scaling_reference import ScaledData  # noqa: PLC0415 (only for the reference engine)
     else:
         from mdx2.scaling import ScaledData  # noqa: PLC0415 (imports numba)
+    extra = {}
+    if engine != "reference":
+        if statistics == "poisson":
+            extra.update(poisson_columns(hkl, coverage_min))
+        partial = bragg_partials(hkl, partiality_cutoff)
+        if partial.any():
+            extra["fit_exclude"] = partial
+            logger.info(
+                "Leaving {} partial Bragg-centred observations out of the fits (rs_volume < {} x voxel volume)",
+                int(partial.sum()), partiality_cutoff,
+            )  # fmt: skip
     with P.step("init_data"):
         S = ScaledData(
             hkl.intensity,
@@ -318,7 +358,11 @@ def load_data_for_scaling(*hkl_files, engine="fast"):
             ix=hkl.ix,
             iy=hkl.iy,
             batch=hkl.batch,
+            **extra,
         )
+    if engine != "reference" and statistics == "poisson":
+        logger.info("Poisson statistics: {} voxels", S.nvoxels)
+        log_slivers(logger, S, coverage_min)
 
     with P.step("mask_singletons"):
         nsingletons = S.mask_singletons()
@@ -333,12 +377,19 @@ def run_scale(params):
 
     profiling.PROFILER = P = profiling.Profiler(params.profile, params.profile_file)
 
-    S = load_data_for_scaling(*params.hkl, engine=params.engine)
+    S = load_data_for_scaling(
+        *params.hkl,
+        engine=params.engine,
+        statistics=params.statistics,
+        partiality_cutoff=params.partiality_cutoff,
+        coverage_min=params.coverage_min,
+    )
 
     if params.engine == "reference":
         from mdx2.scaling_reference import BatchModelRefiner  # noqa: PLC0415
 
-        logger.info("Reference engine (single-threaded, legacy outlier rejection)")
+        logger.info("Reference engine (single-threaded, Gaussian statistics, legacy outlier rejection, no partiality "
+                    "cutoff)")  # fmt: skip
     else:
         from mdx2.parallel import set_threads  # noqa: PLC0415
         from mdx2.scaling import BatchModelRefiner  # noqa: PLC0415
