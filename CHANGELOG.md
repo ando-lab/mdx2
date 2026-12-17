@@ -4,6 +4,11 @@ Release notes for mdx2. Versions before 1.0.2 are not listed.
 
 ## Unreleased (in `dev`)
 
+Dependencies.
+
+- dxtbx >= 3.28.1 (DIALS >= 3.28.1), the first release that reads NXmx files whose `depends_on` chain is broken, such as the CHESS Eiger 16M master files (cctbx/dxtbx#866). dxtbx 3.28.1 is built for Python >= 3.11, so mdx2 now requires Python >= 3.11 (previously 3.10, which `env.yaml` pinned).
+- CHESS Eiger data no longer need the dials-extensions format class to be read. Its header gives the rotation axis as (1, 0, 0), but the CHESS goniometer rotates the other way: pass `geometry.goniometer.axis=-1,0,0` to `dials.import` (which dials-extensions did automatically). `mdx2.import_data` is unaffected: it takes the geometry from the `.expt` file. For CHESS Eiger data recorded with detector firmware older than 2022.1.2, whose module size dials-extensions also corrects, the extension can still be installed.
+
 Command line (#93). Scripts written for 1.x need the changes marked *removed*.
 
 - `--nproc N` means the same in every command: use at most N CPU cores. `-1` (the default everywhere; previously 1 for most commands) uses all the CPUs available to the process, respecting the affinity mask and container CPU quotas. Other negative values are rejected (previously -N meant all but N - 1). The count is advisory: a command uses fewer if it has fewer tasks (e.g. one process per detector module) or fewer CPUs are available. Commands that run in one process accept it and ignore it.
@@ -59,7 +64,6 @@ Faster `mdx2.scale`: the same alternating-least-squares algorithm, with compiled
 - Faster grouping of symmetry-equivalent observations (`HKLTable.unique`), used by `mdx2.scale` and `mdx2.merge`.
 - Scale files are unchanged, so downstream steps (`mdx2.merge`, `mdx2.reintegrate`, reports) work as before.
 - New dependencies: `numba`, `threadpoolctl`, `psutil`.
-- `env.yaml` no longer pins Python to 3.10 (dxtbx releases after 3.24, needed for recent Eiger files, are built for Python >= 3.11).
 
 ## 1.0.5
 

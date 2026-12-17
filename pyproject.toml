@@ -12,7 +12,7 @@ license-files = ["LICEN[CS]E*"]
 authors = [
     { email = "spm82@cornell.edu", name = "Steve Meisburger" },
 ]
-requires-python = ">= 3.10"
+requires-python = ">= 3.11"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
@@ -21,7 +21,7 @@ dependencies = [
     "numpy",
     "pandas",
     "scipy",
-    "dxtbx", 
+    "dxtbx>=3.28.1",  # NXmx depends_on fix (cctbx/dxtbx#866): recent Eiger files, e.g. CHESS
     "hdf5plugin",
     "bitshuffle",
     "numcodecs",
