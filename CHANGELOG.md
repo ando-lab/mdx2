@@ -2,7 +2,9 @@
 
 Release notes for mdx2. Versions before 1.0.2 are not listed.
 
-## Unreleased (in `dev`)
+## 2.0.0 (in `dev`, not yet released)
+
+File format, command line and dependencies change in 2.0: see the entries below, and the *removed* markers for what scripts written for 1.x need to change.
 
 Dependencies.
 
