@@ -360,6 +360,13 @@ class HKLGrid:
     def ncols(self):
         return len(self._data)
 
+    def to_xarray(self):
+        """As an xarray.Dataset with a variable per column, on fractional (h, k, l) coordinates."""
+        import xarray as xr  # noqa: PLC0415 (only for to_xarray: the command-line tools import this module)
+
+        coords = dict(zip(self.axes_names, self.axes))
+        return xr.Dataset({k: (self.axes_names, v) for k, v in self._data.items()}, coords=coords)
+
     @property
     def shape(self):
         sh = (0, 0, 0)
@@ -547,6 +554,21 @@ class ImageSeries:
     @property
     def data_masked(self):
         return np.ma.masked_equal(self._as_np(self.data), self._maskval, copy=False)
+
+    def to_xarray(self):
+        """As an xarray.DataArray of counts (float32, masked pixels NaN) on (phi, iy, ix), with exposure_time along
+        phi. This reads every frame into memory: take a slice first, e.g. image_series[:10, :, :].to_xarray()."""
+        import xarray as xr  # noqa: PLC0415 (only for to_xarray: the command-line tools import this module)
+
+        data = self._as_np(self.data)
+        counts = data.astype(np.float32)
+        counts[data == self._maskval] = np.nan
+        return xr.DataArray(
+            counts,
+            dims=("phi", "iy", "ix"),
+            coords={"phi": self.phi, "iy": self.iy, "ix": self.ix, "exposure_time": ("phi", self.exposure_times)},
+            name="counts",
+        )
 
     @property
     def virtual_source_files(self):

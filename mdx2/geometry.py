@@ -8,6 +8,20 @@ from mdx2.io import array_field, loadobj, nxload
 from mdx2.utils import interp2, interp3, interp_g2g_trilinear
 
 
+def _to_xarray(dims, axes, columns, names=None):
+    """DataArray for one column, else a Dataset with a variable per column (default names signal0, signal1, ...)."""
+    import xarray as xr  # noqa: PLC0415 (only for to_xarray: the command-line tools import this module)
+
+    dims = tuple(dims)
+    coords = dict(zip(dims, axes))
+    columns = list(columns)
+    if len(columns) == 1 and names is None:
+        return xr.DataArray(columns[0], dims=dims, coords=coords)
+    if names is None:
+        names = [f"signal{j}" for j in range(len(columns))]
+    return xr.Dataset({n: (dims, c) for n, c in zip(names, columns)}, coords=coords)
+
+
 class GaussianPeak:
     """Handy functions for 3d Gaussians"""
 
@@ -105,6 +119,11 @@ class GridData:
         else:
             return np.stack(outdata, axis=len(args[0].shape))
 
+    def to_xarray(self, names=None):
+        """As an xarray.DataArray (one column), or an xarray.Dataset with a variable per column (named by `names`,
+        default signal0, signal1, ...). Dimensions and coordinates are the grid axes."""
+        return _to_xarray(self.axes_names, self.axes, self.data_unstacked, names)
+
     def to_nexus(self):
         axes = [NXfield(ax, name=n) for ax, n in zip(self.axes, self.axes_names)]
         return NXdata(array_field(self.data, "signal"), axes, name="grid_data")
@@ -138,6 +157,10 @@ class MillerIndex(GridData):
     @property
     def axes(self):
         return (self.phi, self.iy, self.ix)
+
+    def to_xarray(self):
+        """As an xarray.Dataset with variables h, k, l on the (phi, iy, ix) grid."""
+        return _to_xarray(("phi", "iy", "ix"), self.axes, (self.h, self.k, self.l), ("h", "k", "l"))
 
     def regrid(self, new_phi, new_iy, new_ix):
         new_axes = (new_phi, new_iy, new_ix)
@@ -234,6 +257,10 @@ class Corrections(GridData):
     @property
     def axes(self):
         return (self.iy, self.ix)
+
+    def to_xarray(self):
+        """As an xarray.Dataset with a variable per correction on the (iy, ix) grid."""
+        return _to_xarray(("iy", "ix"), self.axes, [self.__dict__[k] for k in self._data_keys], self._data_keys)
 
     def interpolate(self, iy, ix, order=1):
         outdata = GridData.interpolate(self, iy, ix, order=order)
