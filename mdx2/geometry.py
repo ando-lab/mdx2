@@ -204,8 +204,8 @@ class Corrections(GridData):
         efficiency=None,
         attenuation=None,
         polarization=None,
-        inverse_lorentz=None,
         d3s=None,
+        zeta=None,
     ):
         self.iy = iy
         self.ix = ix
@@ -213,10 +213,18 @@ class Corrections(GridData):
         self.efficiency = efficiency
         self.attenuation = attenuation
         self.polarization = polarization
-        self.inverse_lorentz = inverse_lorentz
         self.d3s = d3s
+        self.zeta = zeta  # signed inverse Lorentz factor (DIALS zeta; < 0: entering the Ewald sphere); mdx2 >= 2.0
 
-    _data_keys = ["solid_angle", "efficiency", "attenuation", "polarization", "inverse_lorentz", "d3s"]
+    @property
+    def inverse_lorentz(self):
+        """|zeta| (mdx2 < 2.0 stored this map; files from then have no zeta and give None)."""
+        return None if self.zeta is None else np.abs(self.zeta)
+
+    @property
+    def _data_keys(self):
+        keys = ["solid_angle", "efficiency", "attenuation", "polarization", "d3s"]
+        return keys + ["zeta"] if self.zeta is not None else keys
 
     @property
     def data(self):
@@ -256,9 +264,10 @@ class Corrections(GridData):
             efficiency=NXdata(array_field(self.efficiency, "signal"), axes),
             attenuation=NXdata(array_field(self.attenuation, "signal"), axes),
             polarization=NXdata(array_field(self.polarization, "signal"), axes),
-            inverse_lorentz=NXdata(array_field(self.inverse_lorentz, "signal"), axes),
             d3s=NXdata(array_field(self.d3s, "signal"), axes),
         )
+        if self.zeta is not None:
+            nxgroup["zeta"] = NXdata(array_field(self.zeta, "signal"), axes)
         return nxgroup
 
     @staticmethod
@@ -275,8 +284,8 @@ class Corrections(GridData):
             efficiency=get_value(nxgroup.efficiency),
             attenuation=get_value(nxgroup.attenuation),
             polarization=get_value(nxgroup.polarization),
-            inverse_lorentz=get_value(nxgroup.inverse_lorentz),
             d3s=get_value(nxgroup.d3s),
+            zeta=get_value(nxgroup.zeta) if "zeta" in nxgroup else None,
         )
 
     def __str__(self):

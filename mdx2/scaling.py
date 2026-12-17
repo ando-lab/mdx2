@@ -23,11 +23,15 @@ from mdx2._scaling_kernels import (
     k_apply,
     k_group_order,
     k_merge,
+    k_merge_counts,
     k_normal,
     k_outliers,
     k_outliers_loo,
+    k_outliers_voxel,
+    k_sigma_pred,
     k_split_half,
     k_values,
+    k_voxel_stats,
 )
 from mdx2.parallel import check_count
 from mdx2.profiling import note
@@ -638,11 +642,26 @@ def _calc_points(x, dx=1, nx=None, integer_limits=True, x_min=None, x_max=None):
 
 
 class ScaledData:
-    """Observations for scaling (same constructor and the methods mdx2.scale uses as mdx2.scaling.ScaledData)."""
+    """Observations for scaling (same constructor and the methods mdx2.scale uses as mdx2.scaling.ScaledData).
+
+    Poisson statistics (counts given, with background_counts and exposure: I = (counts - background_counts) /
+    exposure, as written by mdx2.correct): merging sums counts (merge), fits weight observations by their predicted
+    counts (fit_sigma, IRLS: recomputed for every fit), and two-sided outlier rejection compares whole voxels, each
+    voxel's observations summed (voxel: a label that tells the voxels of a group apart, e.g. from op and batch).
+    Counts used as variances are floored at the counts expected without signal (background + E offset).
+    Otherwise (Gaussian, mdx2 <= 1.0.5): inverse-variance weights from sigma.
+
+    fit_exclude (bool array, optional): observations left out of the fits only (not of merging or outlier tests).
+    coverage, coverage_min (Poisson): each observation's reciprocal-space volume in voxel volumes (rs_volume x
+    prod(ndiv)); voxels whose summed coverage is below coverage_min (slivers: a corner of a voxel clipped by a module
+    gap or the detector edge, or grazed near the rotation axis) are masked as a whole, before anything else.
+    """
 
     def __init__(
-        self, I, sigma, ih, phi=None, ix=None, iy=None, s=None, batch=None, scale=None, offset=None, mask=None
-    ):
+        self, I, sigma, ih, phi=None, ix=None, iy=None, s=None, batch=None, scale=None, offset=None, mask=None,
+        counts=None, background_counts=None, exposure=None, voxel=None, fit_exclude=None, coverage=None,
+        coverage_min=0.0,
+    ):  # fmt: skip
         n = len(I)
         self._I, self._sigma = np.ascontiguousarray(I), np.ascontiguousarray(sigma)
         self._ih = np.ascontiguousarray(ih, dtype=np.int64)
@@ -659,12 +678,56 @@ class ScaledData:
             self._batches = [slice(int(a), int(b)) for a, b in zip(bounds[:-1], bounds[1:])]
         self.scale = np.ones(n) if scale is None else np.asarray(scale, dtype=np.float64)
         self.offset = np.zeros(n) if offset is None else np.asarray(offset, dtype=np.float64)
+        self.poisson = counts is not None
         if mask is None:
-            sg = self._sigma
-            mask = np.isnan(self._I) | np.isnan(sg) | (sg == 0) | np.isinf(sg)
+            if self.poisson:  # zero counts (sigma 0) are valid observations
+                mask = np.isnan(self._I)
+            else:
+                sg = self._sigma
+                mask = np.isnan(self._I) | np.isnan(sg) | (sg == 0) | np.isinf(sg)
         self.mask = np.ascontiguousarray(mask, dtype=np.bool_)
         self._ihmax = int(self._ih.max())
         self._order, self._gstart = k_group_order(self._ih, self._ihmax + 1)
+        self.fit_exclude = None if fit_exclude is None else np.ascontiguousarray(fit_exclude, dtype=np.bool_)
+        if self.poisson:
+            if background_counts is None or exposure is None or voxel is None:
+                raise ValueError("Poisson statistics need counts, background_counts, exposure and voxel")
+            self._C, self._bkg, self._expo = (np.ascontiguousarray(a) for a in (counts, background_counts, exposure))
+            ex = self._expo
+            self.mask |= np.isnan(self._C) | np.isnan(self._bkg) | ~(ex > 0) | np.isinf(ex)
+            vid, vgroup = self._voxels(np.asarray(voxel, dtype=np.int64))
+            G = self._ihmax + 1
+            self._coverage = None if coverage is None else np.asarray(coverage, dtype=np.float64)
+            self.n_slivers = np.zeros(G, np.int64)
+            self.sliver_voxels = self.sliver_observations = 0
+            if self._coverage is not None and coverage_min > 0:
+                vcov = np.bincount(vid, self._coverage, minlength=self.nvoxels)
+                sliver = vcov < coverage_min
+                rows = sliver[vid] & ~self.mask
+                self.mask |= sliver[vid]
+                self.n_slivers = np.bincount(vgroup, sliver, minlength=G).astype(np.int64)
+                self.sliver_voxels, self.sliver_observations = int(sliver.sum()), int(rows.sum())
+
+    def coverage_sum(self, mask=None):
+        """Per group: summed coverage (voxel volumes) of the observations not masked (by `mask`, default self.mask);
+        None without coverage."""
+        if not self.poisson or self._coverage is None:
+            return None
+        mask = self.mask if mask is None else mask
+        return np.bincount(self._ih[~mask], self._coverage[~mask], minlength=self._ihmax + 1)
+
+    def _voxels(self, label):
+        """Voxels: observations with the same group and label, numbered group by group. Observations ordered by voxel
+        (vorder) with each voxel's start (vstart), and each group's first voxel (gvstart)."""
+        G = self._ihmax + 1
+        L = int(label.max()) + 1
+        vk, vid = np.unique(self._ih * L + label, return_inverse=True)
+        vid = vid.ravel()
+        self._vorder, self._vstart = k_group_order(vid, vk.size)
+        self._gvstart = np.zeros(G + 1, np.int64)
+        np.cumsum(np.bincount(vk // L, minlength=G), out=self._gvstart[1:])
+        self.nvoxels = int(vk.size)
+        return vid, vk // L  # voxel of each observation, group of each voxel
 
     @property
     def nchunk(self):
@@ -685,14 +748,49 @@ class ScaledData:
         return int(single.sum())
 
     def merge(self, mask=None):
-        """Inverse-variance weighted mean per group of the scaled observations not masked (by `mask`, default
-        self.mask). Returns Im, sigma_m (NaN for empty groups) and counts."""
+        """Per group, the scaled observations not masked (by `mask`, default self.mask): count sum (Poisson) or
+        inverse-variance weighted mean (Gaussian). Returns Im, sigma_m (NaN for empty groups) and counts."""
         mask = self.mask if mask is None else np.ascontiguousarray(mask, dtype=np.bool_)
         G = self._ihmax + 1
         Im, sigm, counts = np.empty(G), np.empty(G), np.empty(G, dtype=np.int64)
-        k_merge(self._gstart, self._order, mask, self._I, self._sigma, self.scale, self.offset, Im, sigm, counts)
+        if self.poisson:
+            k_merge_counts(
+                self._gstart, self._order, mask, self._C, self._bkg, self._expo, self.scale, self.offset, Im, sigm,
+                counts,
+            )  # fmt: skip
+        else:
+            k_merge(self._gstart, self._order, mask, self._I, self._sigma, self.scale, self.offset, Im, sigm, counts)
         check_count("mdx2.scaling merge", int(counts.sum()), int(np.count_nonzero(~mask)))
         return Im, sigm, counts
+
+    @property
+    def fit_mask(self):
+        """Observations left out of the fits: masked or in fit_exclude."""
+        return self.mask if self.fit_exclude is None else self.mask | self.fit_exclude
+
+    def fit_sigma(self, Im):
+        """Standard errors that weight the fits: from the predicted counts at the merged values Im, with the current
+        scale and offset (Poisson), or sigma (Gaussian)."""
+        if not self.poisson:
+            return self._sigma
+        out = np.empty(len(self))
+        k_sigma_pred(
+            self.fit_mask, self._ih, np.asarray(Im, dtype=np.float64), self._bkg, self._expo, self.scale, self.offset,
+            out, self.nchunk,
+        )  # fmt: skip
+        return out
+
+    def voxel_stats(self, Im, mask=None):
+        """Poisson: per group, voxels with observations not masked (by `mask`, default self.mask) and the reduced
+        chi-squared of their summed counts about Im (NaN with fewer than two voxels)."""
+        mask = self.mask if mask is None else np.ascontiguousarray(mask, dtype=np.bool_)
+        G = self._ihmax + 1
+        nvox, chi2 = np.empty(G, np.int64), np.empty(G)
+        k_voxel_stats(
+            self._gvstart, self._vstart, self._vorder, mask, self._C, self._bkg, self._expo, self.scale,
+            self.offset, np.asarray(Im, dtype=np.float64), nvox, chi2,
+        )  # fmt: skip
+        return nvox, chi2
 
     def weights(self):
         """Inverse variances of the scaled observations, (scale / sigma)^2; 0 where masked."""
@@ -734,6 +832,17 @@ class ScaledData:
             nhigh, nlow, nrounds = (np.empty(G, dtype=np.int64) for _ in range(3))
             capped = np.empty(G, dtype=np.int8)
             before = self.count()
+            if self.poisson:  # whole voxels, count space; high / low count voxels
+                k_outliers_voxel(
+                    self._gvstart, self._vstart, self._vorder, self.mask, self._C, self._bkg, self._expo, self.scale,
+                    self.offset, float(nsigma), int(max_rounds), nhigh, nlow, nrounds, capped,
+                )  # fmt: skip
+                n = before - self.count()
+                self.last_outliers = dict(
+                    high=int(nhigh.sum()), low=int(nlow.sum()), total=n, rounds=int(nrounds.max(initial=0)),
+                    capped=np.flatnonzero(capped), unit="voxels", nhigh=nhigh, nlow=nlow,
+                )  # fmt: skip
+                return n
             k_outliers_loo(
                 self._gstart,
                 self._order,
@@ -756,10 +865,15 @@ class ScaledData:
                 total=n,
                 rounds=int(nrounds.max(initial=0)),
                 capped=np.flatnonzero(capped),
+                unit="observations",
+                nhigh=nhigh,
+                nlow=nlow,
             )
             return n
         if method != "legacy":
             raise ValueError(f"Unknown outlier method {method!r} (use 'two_sided' or 'legacy')")
+        if self.poisson:
+            raise ValueError("legacy outlier rejection needs Gaussian statistics")
         n = int(
             k_outliers(
                 self.mask,
@@ -909,6 +1023,8 @@ class BatchModelRefiner:
 
     def _fit(self, kind, t, Im, alphas, ridge=None):
         D, v, g = self.data, self.vals, t.grid
+        fmask = D.fit_mask
+        sigma = D.fit_sigma(Im)
         slots, Ay, yy, count = k_normal(
             kind,
             t.nd,
@@ -921,9 +1037,9 @@ class BatchModelRefiner:
             g.tab,
             t.rows.start,
             t.rows.stop,
-            D.mask,
+            fmask,
             D._I,
-            D._sigma,
+            sigma,
             D._ih,
             np.asarray(Im, dtype=np.float64),
             v["a"],
@@ -932,7 +1048,7 @@ class BatchModelRefiner:
             v["d"],
             D.nchunk,
         )
-        check_count("mdx2.scaling fit", int(count), D.count(t.rows))
+        check_count("mdx2.scaling fit", int(count), int(np.count_nonzero(~fmask[t.rows])))
         AA = g.to_csr(slots)
         trAA = AA.diagonal().sum()
         G = AA.copy()

@@ -74,8 +74,10 @@ def correct_block(T, sl, ctx, out):
     t3 = clock()
     count_rate = T.counts[sl] / T.seconds[sl]
     count_rate_error = np.sqrt(T.counts[sl]) / T.seconds[sl]
+    bkg_rate = 0.0
     if ctx["background"] is not None:
-        count_rate = count_rate - ctx["background"].interpolate(T.phi[sl], iy, ix)
+        bkg_rate = ctx["background"].interpolate(T.phi[sl], iy, ix)
+        count_rate = count_rate - bkg_rate
     t4 = clock()
     solid_angle = corr["solid_angle"].copy()
     for name in ctx["applied"]:
@@ -89,11 +91,24 @@ def correct_block(T, sl, ctx, out):
     out["rs_volume"][sl] = rs_volume
     out["intensity"][sl] = intensity
     out["intensity_error"][sl] = intensity_error
+    # counts kept for Poisson statistics: intensity = (counts - background_counts) / exposure
+    exposure = T.seconds[sl] * solid_angle
+    if ctx["lorentz"]:
+        exposure = exposure / rs_volume
+    out["counts"][sl] = T.counts[sl]
+    out["background_counts"][sl] = T.seconds[sl] * bkg_rate
+    out["exposure"][sl] = exposure
+    out["zeta"][sl] = corr["zeta"]
     for name in ("ix", "iy", "phi", "n"):
         out[name][sl] = getattr(T, name)[sl]
     t5 = clock()
     t.update({"|s|": t1 - t0, "to_asu": t2 - t1, "corrections": t3 - t2, "background": t4 - t3, "intensities": t5 - t4})
     return t
+
+
+def require_zeta(Corrections):
+    if Corrections.zeta is None:
+        raise ValueError("the geometry file has no zeta map: rerun mdx2.import_geometry (>= 2.0)")
 
 
 def run_correct(params):
@@ -112,6 +127,7 @@ def run_correct(params):
         T.ndiv = T._ndiv
         del T._ndiv
     Corrections = loadobj(params.geom, "corrections")
+    require_zeta(Corrections)
     Crystal = loadobj(params.geom, "crystal")
     if params.p1:
         logger.info("Using P1 symmetry only (ignoring space group)")
@@ -122,7 +138,7 @@ def run_correct(params):
     P.add("load", clock() - t0)
 
     UB = Crystal.ub_matrix
-    stacked = Corrections.data  # (iy, ix, 6), as Corrections.interpolate uses it
+    stacked = Corrections.data  # (iy, ix, maps), as Corrections.interpolate uses it
     applied = [n for n in ("attenuation", "efficiency", "polarization") if getattr(params, n)]
     ctx = dict(
         UB=UB, det_UB=np.linalg.det(UB), symmetry=Symmetry, background=Bkg, lorentz=params.lorentz, applied=applied,
@@ -138,6 +154,7 @@ def run_correct(params):
 
     n = len(T)
     out = {c: np.empty(n, dtype=np.float32) for c in ("s", "h", "k", "l", "rs_volume", "intensity", "intensity_error")}
+    out.update({c: np.empty(n, dtype=np.float32) for c in ("counts", "background_counts", "exposure", "zeta")})
     out.update({c: np.empty(n, dtype=np.float32) for c in ("ix", "iy", "phi")})
     out.update({c: np.empty(n, dtype=np.int32) for c in ("op", "n")})
     blocks = [slice(i, min(i + BLOCK_ROWS, n)) for i in range(0, n, BLOCK_ROWS)]
@@ -160,10 +177,14 @@ def run_correct(params):
     T.rs_volume = out.pop("rs_volume")
     T.intensity = out.pop("intensity")
     T.intensity_error = out.pop("intensity_error")
+    counts, background_counts, exposure = out.pop("counts"), out.pop("background_counts"), out.pop("exposure")
+    zeta = out.pop("zeta")
     del T.counts
     del T.seconds
     del T.pixels
     T.ix, T.iy, T.phi, T.n = out.pop("ix"), out.pop("iy"), out.pop("phi"), out.pop("n")
+    T.counts, T.background_counts, T.exposure = counts, background_counts, exposure
+    T.zeta = zeta
     logger.info("Reflections processed: {}", len(T))
     logger.info("Saving corrected data to {}...", params.outfile)
     saveobj(T, params.outfile, name="hkl_table", append=False)
@@ -193,6 +214,7 @@ def run_correct_reference(params):
         del T._ndiv
 
     Corrections = loadobj(geom, "corrections")
+    require_zeta(Corrections)
     Crystal = loadobj(geom, "crystal")
 
     if p1:
@@ -217,6 +239,7 @@ def run_correct_reference(params):
     count_rate = T.counts / T.seconds
     count_rate_error = np.sqrt(T.counts) / T.seconds
 
+    bkg_count_rate = 0.0
     if background is not None:
         Bkg = loadobj(background, "binned_image_series")
         bkg_count_rate = Bkg.interpolate(T.phi, T.iy, T.ix)
@@ -251,6 +274,13 @@ def run_correct_reference(params):
         T.intensity *= T.rs_volume
         T.intensity_error *= T.rs_volume
 
+    # counts kept for Poisson statistics: intensity = (counts - background_counts) / exposure
+    exposure = T.seconds * solid_angle
+    if lorentz:
+        exposure = exposure / T.rs_volume
+    background_counts = T.seconds * bkg_count_rate * np.ones_like(T.seconds)
+    counts = T.counts
+
     # remove some unnecessary columns
     del T.counts
     del T.seconds
@@ -269,6 +299,10 @@ def run_correct_reference(params):
     T.rs_volume = T.rs_volume.astype(np.float32)
     T.n = T.n.astype(np.int32)
     T.op = T.op.astype(np.int32)
+    T.counts = counts.astype(np.float32)
+    T.background_counts = background_counts.astype(np.float32)
+    T.exposure = exposure.astype(np.float32)
+    T.zeta = Cinterp["zeta"].astype(np.float32)
 
     logger.info("Reflections processed: {}", len(T))
     logger.info("Saving corrected data to {}...", outfile)

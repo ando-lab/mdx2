@@ -16,6 +16,7 @@ from mdx2.data import HKLTable
 from mdx2.io import loadobj, saveobj
 from mdx2.parallel import set_threads
 from mdx2.scaling import BatchModelRefiner, ScaledData
+from mdx2.scaling_io import log_slivers, poisson_columns
 
 
 @dataclass
@@ -45,6 +46,16 @@ class Parameters:
     -N = all available CPUs but N-1"""
     profile: bool = False  # log a summary of wall time and memory per step (load, group, apply, merge, ...)
     profile_file: Optional[str] = None  # write wall time and memory per step to this file (JSON lines)
+    statistics: str = "poisson"
+    """"poisson" (default; needs the counts written by mdx2.correct >= 2.0): each group is the count sum of its
+    observations, I = sum(counts - background - E offset) / sum(E) with E = scale x exposure, sigma = sqrt(max(sum
+    counts, sum(background + E offset))) / sum(E) (no counts: the error of the background); outliers are whole voxels
+    (all observations of one voxel, summed), compared in count space. "gaussian"
+    (mdx2 <= 1.0.5): inverse-variance weighted mean of the observations, outliers are single observations"""
+    coverage_min: float = 0.2
+    """Poisson only: mask voxels (one transit: op, batch and direction through the Ewald sphere) whose observations
+    together sample less than this fraction of a voxel's reciprocal-space volume: slivers clipped by a module gap or
+    the detector edge, or grazed near the rotation axis. 0: keep all"""
 
     def __post_init__(self):
         """Validate inter-parameter dependencies and outlier parameter"""
@@ -52,6 +63,12 @@ class Parameters:
             raise ValueError("--geometry argument is required for symmetry-based splitting")
         if self.outlier_method not in ("two_sided", "legacy"):
             raise ValueError(f"Unknown outlier_method {self.outlier_method!r} (use 'two_sided' or 'legacy')")
+        if self.statistics not in ("poisson", "gaussian"):
+            raise ValueError(f"Unknown statistics {self.statistics!r} (use 'poisson' or 'gaussian')")
+        if self.statistics == "poisson" and self.outlier_method == "legacy":
+            raise ValueError("outlier_method 'legacy' needs --statistics gaussian")
+        if self.coverage_min < 0:
+            raise ValueError(f"coverage_min must be >= 0, got {self.coverage_min}")
         if self.outlier is not None and self.outlier <= 0:
             raise ValueError(f"outlier must be > 0, got {self.outlier}")
         if len(self.scale) != len(self.hkl):
@@ -86,6 +103,7 @@ def run_merge(params):
     with P.step("group"):
         (h, k, l), index_map, counts = hkl.unique()
 
+    poisson = params.statistics == "poisson"
     with P.step("init_data"):
         S = ScaledData(
             hkl.intensity,
@@ -96,7 +114,11 @@ def run_merge(params):
             ix=hkl.ix,
             iy=hkl.iy,
             batch=hkl.batch,
+            **(poisson_columns(hkl, params.coverage_min) if poisson else {}),
         )
+    if poisson:
+        logger.info("Poisson statistics (count sums; outliers are whole voxels): {} voxels", S.nvoxels)
+        log_slivers(logger, S, params.coverage_min)
     set_threads(params.nproc)
     MR = BatchModelRefiner(S)
 
@@ -115,6 +137,12 @@ def run_merge(params):
     logger.info("Merging observations...")
     with P.step("merge"):
         Im, sigmam, counts = S.merge()
+    G = len(h)
+    extra = {}
+    if poisson:
+        mask_all = S.mask.copy()
+        extra.update(intensity_all=Im, intensity_error_all=sigmam)
+        nhigh, nlow = np.zeros(G, np.int64), np.zeros(G, np.int64)
 
     if params.outlier is not None:
         with P.step("mask_outliers", method=params.outlier_method):
@@ -134,14 +162,22 @@ def run_merge(params):
                         worst,
                         ", ..." if len(o["capped"]) > 5 else "",
                     )
-                logger.info(
-                    "Removed {} outliers (|leave-one-out residual| >{} sigma; {} high, {} low; {} round(s))",
-                    nout,
-                    params.outlier,
-                    o["high"],
-                    o["low"],
-                    o["rounds"],
-                )
+                if poisson:
+                    nhigh, nlow = o["nhigh"], o["nlow"]
+                    logger.info(
+                        "Removed {} observations in {} outlier voxels (|leave-one-out residual| >{} sigma; {} high, "
+                        "{} low; {} round(s))",
+                        nout, o["high"] + o["low"], params.outlier, o["high"], o["low"], o["rounds"],
+                    )  # fmt: skip
+                else:
+                    logger.info(
+                        "Removed {} outliers (|leave-one-out residual| >{} sigma; {} high, {} low; {} round(s))",
+                        nout,
+                        params.outlier,
+                        o["high"],
+                        o["low"],
+                        o["rounds"],
+                    )
         logger.info("Merging again...")
         with P.step("merge"):
             Im, sigmam, counts = S.merge()
@@ -151,6 +187,21 @@ def run_merge(params):
         intensity_error=sigmam.astype(np.float32),
         count=counts.astype(np.int32),
     )
+    if poisson:
+        with P.step("voxel_stats"):
+            nvox, chi2 = S.voxel_stats(Im)
+            _, chi2_all = S.voxel_stats(extra["intensity_all"], mask=mask_all)
+        cols.update(
+            n_voxels=nvox.astype(np.int32),  # voxels merged (each the sum of its observations)
+            n_high=np.asarray(nhigh, dtype=np.int32),  # outlier voxels above / below the others
+            n_low=np.asarray(nlow, dtype=np.int32),
+            intensity_all=extra["intensity_all"].astype(np.float32),  # before outlier rejection
+            intensity_error_all=extra["intensity_error_all"].astype(np.float32),
+            chi2_all=chi2_all.astype(np.float32),  # reduced chi-squared of the voxels, before / after rejection
+            chi2=chi2.astype(np.float32),
+            n_slivers=S.n_slivers.astype(np.int32),  # voxels masked by the sliver cut (coverage < coverage_min)
+            coverage=S.coverage_sum().astype(np.float32),  # summed coverage of the merged voxels (voxel volumes)
+        )
 
     split = params.split
     if split is not None:

@@ -322,16 +322,16 @@ class Experiment:
         efficiency = calc_efficiency(self._panel, cosw)
         attenuation = calc_attenuation(self._beam, d)
         polarization = calc_polarization(self._beam, xyz, d)
-        inverse_lorentz = calc_inverse_lorentz(self._beam, self._goniometer, xyz, d)
-        d3s = calc_d3s(self._beam, self._scan, solid_angle, inverse_lorentz)
+        zeta = calc_zeta(self._beam, self._goniometer, xyz, d)
+        d3s = calc_d3s(self._beam, self._scan, solid_angle, np.abs(zeta))
 
         return {
             "solid_angle": solid_angle,
             "efficiency": efficiency,
             "attenuation": attenuation,
             "polarization": polarization,
-            "inverse_lorentz": inverse_lorentz,
             "d3s": d3s,
+            "zeta": zeta,
         }
 
 
@@ -930,10 +930,12 @@ def calc_polarization(beam, xyz, d):
     return p * (1 - cos_phi1 * cos_phi1) + (1 - p) * (1 - cos_phi2 * cos_phi2)
 
 
-def calc_inverse_lorentz(beam, goniometer, xyz, d):
+def calc_zeta(beam, goniometer, xyz, d):
+    """Signed zeta = m2 . (s1 x s0) / (|s1| |s0|), as in DIALS: |zeta| is the inverse Lorentz factor, and a reflection
+    is entering the Ewald sphere where zeta < 0 (DIALS' "entering" flag). Depends only on the detector position."""
     m2 = goniometer.get_rotation_axis()
     e0 = beam.get_unit_s0()
-    return np.abs(np.dot(np.cross(e0, xyz), m2) / d)
+    return np.dot(np.cross(xyz, e0), m2) / d
 
 
 def calc_d3s(beam, scan, solidAngle, Linv):
