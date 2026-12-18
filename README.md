@@ -13,6 +13,14 @@ New here? Have a look at our recent [Blog post](https://prismscience.org/researc
 
 ## Versions
 
+### What's new in 2.0
+
+- **Much faster.** The slow steps run compiled, multi-threaded code: `mdx2.scale` is 20–30x faster on large datasets and needs about half the memory (two Eiger 16M sweeps: 30 min → 1 min), and importing, peak finding, integration, corrections and merging are all faster, with less memory. Files are compressed with Blosc instead of gzip, so they are written and read several times faster.
+- **Good defaults, fewer options to remember.** Every command uses all available CPU cores (`--nproc N` limits it to N). `mdx2.scale` refines all four scaling models (what `--mca2020` used to do). `mdx2.merge` rejects outliers and splits the data into random half-datasets for CC<sub>1/2</sub>. So, for example, `mdx2.merge corrected.nxs --scale scales.nxs` now does what needed `--outlier 5 --split randomHalf --nproc -1` before.
+- **Better statistics for weak data.** Scaling and merging treat the counts as Poisson-distributed, which matters where voxels record only a few photons.
+
+Data processed with 1.x: re-run the *mdx2* steps from `mdx2.import_geometry` on (scaling and merging need geometry and corrected files from 2.0, and say so if given older ones). Scripts written for 1.x: see the options marked *removed* in the CHANGELOG. 2.0 needs Python ≥ 3.11 and DIALS/dxtbx ≥ 3.28.1.
+
 Release notes for each version, including changes not yet released (in `dev`): [CHANGELOG.md](CHANGELOG.md).
 
 ## Installation
