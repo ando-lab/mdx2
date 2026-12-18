@@ -1,4 +1,4 @@
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.10519719.svg)](https://doi.org/10.5281/zenodo.10519719)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.10519718.svg)](https://doi.org/10.5281/zenodo.10519718)
 [![Anaconda-Server Badge](https://anaconda.org/conda-forge/mdx2/badges/version.svg)](https://anaconda.org/conda-forge/mdx2)
 
 # *mdx2*: macromolecular diffuse scattering data reduction in python
@@ -9,7 +9,7 @@ New here? Have a look at our recent [Blog post](https://prismscience.org/researc
 
 - Introductory walkthrough using a small insulin dataset: [examples/insulin-tutorial](examples/insulin-tutorial/README.md)
 - Scripts and notebooks to regenerate the figures from Meisburger & Ando, Acta Cryst. D (2024): [examples/insulin-multi-crystal](examples/insulin-multi-crystal).
-- External repo that batch reprocesses Mac1 datasets for an upcoming article: [github.com/prism-science/diffuse-processing-mac1-east-west](https://github.com/prism-science/diffuse-processing-mac1-east-west)
+- External repo that batch reprocesses the Mac1 datasets in Zielinski et al., The Stacks (2026): [github.com/prism-science/diffuse-processing-mac1-east-west](https://github.com/prism-science/diffuse-processing-mac1-east-west)
 
 ## Versions
 
@@ -75,8 +75,12 @@ pytest -q
 
 Publications describing [ando-lab/mdx2](https://github.com/ando-lab/mdx2):
 
-- Meisburger SP & Ando N. Scaling and merging macromolecular diffuse scattering with *mdx2*. Acta Cryst. D**80**, 299-313. [DOI](https://doi.org/10.1107/S2059798324002705)
-- Meisburger SP & Ando N. Chapter Two - Processing macromolecular diffuse scattering data. In *Methods in Enzymology* Volume **688**, 43-86. [DOI](https://doi.org/10.1016/bs.mie.2023.06.010), [BioRxiv](https://www.biorxiv.org/content/10.1101/2023.06.04.543637v1)
+- Meisburger SP & Ando N. Scaling and merging macromolecular diffuse scattering with *mdx2*. Acta Cryst. D **80**, 299–313 (2024). [DOI](https://doi.org/10.1107/S2059798324002705)
+- Meisburger SP & Ando N. Chapter Two - Processing macromolecular diffuse scattering data. In *Methods in Enzymology* Volume **688**, 43–86 (2023). [DOI](https://doi.org/10.1016/bs.mie.2023.06.010), [BioRxiv](https://www.biorxiv.org/content/10.1101/2023.06.04.543637v1)
+
+Publications using *mdx2*:
+
+- Zielinski K, Meisburger SP, Lu K, Bassim V, Holton J, Fraser JS & Ando N. Iterating diffuse scattering protocols in parallel leads to reproducible, high-quality data from Mac1. *The Stacks* (2026). [DOI](https://doi.org/10.82153/hrpy-t681)
 
 *Mdx2* is based on algorithms and general philosophy of [ando-lab/mdx-lib](https://github.com/ando-lab/mdx-lib), described here:
 

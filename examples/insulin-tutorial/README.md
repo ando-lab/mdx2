@@ -2,7 +2,11 @@
 
 This tutorial demonstrates the essential steps of reciprocal space mapping with `mdx2` on a small dataset from cubic insulin.
 
-The tutorial is based on the [data processing workshop](https://github.com/ando-lab/erice-2022-data-reduction) at the [2022 Erice School on Diffuse Scattering](https://crystalerice.org/2022/programme_ds.php) and it accompanies a chapter on data processing in the forthcoming Methods in Enzymology volume "Crystallography of Protein Dynamics”.
+The tutorial is based on the [data processing workshop](https://github.com/ando-lab/erice-2022-data-reduction) at the [2022 Erice School on Diffuse Scattering](https://crystalerice.org/2022/programme_ds.php). An earlier version of it is Section 3 of:
+
+> Meisburger SP & Ando N. Processing macromolecular diffuse scattering data. Methods in Enzymology **688**, 43–86 (2023). [DOI](https://doi.org/10.1016/bs.mie.2023.06.010) ([free version](https://pmc.ncbi.nlm.nih.gov/articles/PMC10274731/))
+
+The chapter was written for *mdx2* 0.3.1. These notebooks have since been updated for *mdx2* 2.0, which changed the scaling, merging and reporting steps (Parts 5–7). To follow the chapter exactly, use the notebooks as they were published ([`tutorials/insulin` at commit 7558c69](https://github.com/prism-science/mdx2/tree/7558c69/tutorials/insulin)) with *mdx2* 0.3.1. The last version for *mdx2* 1.x is at tag [`v1.0.5`](https://github.com/prism-science/mdx2/tree/v1.0.5/examples/insulin-tutorial).
 
 To begin, download the jupyter notebooks individually or clone the _mdx2_ repository. Then, follow the instructions below to download the dataset and create a stand-alone Python environment with all of the software used in the tutorial.
 
