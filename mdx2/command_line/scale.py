@@ -10,23 +10,11 @@ import numpy as np
 from loguru import logger
 from simple_parsing import field
 
+from mdx2 import profiling
 from mdx2.command_line import make_argument_parser, with_logging, with_parsing
 from mdx2.data import HKLTable
 from mdx2.io import loadobj, saveobj
-from mdx2.scaling import BatchModelRefiner, ScaledData
-
-
-@dataclass
-class PrescaleParameters:
-    """Options for initial quick refinement of models to a subset of data and/or isotropically averaged data"""
-
-    enable: bool = False  # include pre-scaling refinement
-    subsample: int = 10  # subsample factor for pre-scaling refinement
-    isotropic: bool = True  # use isotropically averaged data for pre-scaling refinement
-    scaling: bool = True  # include scaling model in pre-scaling refinement if scaling.enable is True
-    offset: bool = False  # include offset model in pre-scaling refinement if offset.enable is True
-    detector: bool = False  # include detector model in pre-scaling refinement if detector.enable is True
-    absorption: bool = True  # include absorption model in pre-scaling refinement if absorption.enable is True
+from mdx2.scaling_io import bragg_partials, log_slivers, poisson_columns
 
 
 @dataclass
@@ -45,7 +33,7 @@ class ScalingModelParameters:
 class OffsetModelParameters:
     """Options to control refinement of the offset model"""
 
-    enable: bool = False  # include smooth offset vs. resolution and phi
+    enable: bool = True  # include smooth offset vs. resolution and phi
     alpha_x: float = 1.0  # smoothness vs. s (resolution), multiplies the regularization parameter
     alpha_y: float = 1.0  # smoothness vs. phi, multiplies the regularization parameter
     alpha_min: float = 0.001  # deviation from offset.min, multiplies the regularization parameter
@@ -61,7 +49,7 @@ class OffsetModelParameters:
 class DetectorModelParameters:
     """Options to control refinement of the detector model"""
 
-    enable: bool = False  # include smooth scale vs. detector xy position
+    enable: bool = True  # include smooth scale vs. detector xy position
     alpha: float = 1.0  # smoothness vs. xy position: multiplies the regularization parameter
     nx: int = 200  # number of grid control points in the x direction
     ny: int = 200  # number of grid control points in the y direction
@@ -74,7 +62,7 @@ class DetectorModelParameters:
 class AbsorptionModelParameters:
     """Options to control refinement of the absorption model"""
 
-    enable: bool = False  # include smooth scale vs. detector xy position and phi
+    enable: bool = True  # include smooth scale vs. detector xy position and phi
     alpha_xy: float = 10.0  # smoothness vs. xy position: multiplies the regularization parameter
     alpha_z: float = 1.0  # smoothness vs. phi: multiplies the regularization parameter
     nx: int = 20  # number of grid control points in the x direction
@@ -90,7 +78,6 @@ class Parameters:
     """Options for refining a scaling model to unmerged corrected intensities"""
 
     hkl: List[str] = field(positional=True, nargs="+")  # NeXus file(s) containing hkl_table
-    prescale: PrescaleParameters = field(default_factory=PrescaleParameters)
     scaling: ScalingModelParameters = field(default_factory=ScalingModelParameters)
     absorption: AbsorptionModelParameters = field(default_factory=AbsorptionModelParameters)
     detector: DetectorModelParameters = field(default_factory=DetectorModelParameters)
@@ -98,22 +85,42 @@ class Parameters:
     outfile: Optional[List[str]] = field(default=None, nargs="*")
     """name of the output NeXus file(s). If omitted, will attempt a sensible name such as scales.nxs"""
     logfile: str = "mdx2.scale.log"  # name of the log file
-    nproc: int = 1  # number of parallel processes (or 1 for sequential, -1 for all CPUs, -N for all but N+1)
+    nproc: int = -1  # use at most N CPU cores (-1: all available): threads in one process
+    profile: bool = False  # log a summary of wall time and memory per step (load, apply, merge, fit, ...)
+    profile_file: Optional[str] = None  # write wall time and memory per step to this file (JSON lines)
     mca2020: bool = False
-    """shortcut for --scaling.enable True --offset.enable True --detector.enable True --absorption.enable True"""
+    """deprecated (2.0): all four models are refined by default; turn one off with e.g. --detector.enable False.
+    Removed in 2.1"""
+    statistics: str = "poisson"
+    """"poisson" (default; needs the counts written by mdx2.correct >= 2.0: merging sums counts, fits weight
+    observations by their predicted counts, and two-sided outlier rejection compares whole transits, each transit's
+    observations summed) or "gaussian" (mdx2 <= 1.0.5: inverse-variance weights from the observed errors)"""
+    partiality_cutoff: float = 0.8
+    """leave Bragg-centred observations (integer h, k, l) out of the fits if the reciprocal-space volume they sample
+    (rs_volume) is less than this fraction of a voxel's volume: partial observations of a Bragg peak's halo, mainly
+    near the rotation axis, where a transit is split into several observations. They are still merged. 0: keep all"""
+    coverage_min: float = 0.2
+    """Poisson only: mask transits (a voxel's observations with the same op, batch and direction through the Ewald
+    sphere) that together sample less than this fraction of a voxel's reciprocal-space volume: slivers clipped by a
+    module gap or the detector edge, or grazed near the rotation axis. 0: keep all"""
 
     def __post_init__(self):
         """Validate and process parameters after initialization"""
-        # Apply mca2020 shortcut to enable all models
         if self.mca2020:
-            self.scaling.enable = True
-            self.detector.enable = True
-            self.absorption.enable = True
-            self.offset.enable = True
+            logger.warning(
+                "--mca2020 is deprecated and has no effect: all four models are refined by default since mdx2 2.0 "
+                "(turn one off with e.g. --detector.enable False). It will be removed in mdx2 2.1"
+            )
 
         # Check for duplicate input files
         # Note: Same filename in different directories is valid (e.g., /path1/data.nxs, /path2/data.nxs)
         # But truly duplicate paths are not allowed (e.g., data.nxs, data.nxs)
+        if self.statistics not in ("poisson", "gaussian"):
+            raise ValueError(f"Unknown statistics {self.statistics!r} (use 'poisson' or 'gaussian')")
+        if self.coverage_min < 0:
+            raise ValueError(f"coverage_min must be >= 0, got {self.coverage_min}")
+        if self.partiality_cutoff < 0:
+            raise ValueError(f"partiality_cutoff must be >= 0, got {self.partiality_cutoff}")
         if len(self.hkl) != len(set(self.hkl)):
             raise ValueError("Duplicate input files are not allowed")
 
@@ -160,13 +167,21 @@ def generate_default_outfiles(infiles):
 
 
 def mask_outliers(MR, outlier):
-    """Mask outliers"""
+    """Mask outliers (two-sided, ScaledData.mask_outliers)"""
     logger.info("    Applying scale factors...")
     MR.apply()
-    logger.info("    Merging...")
-    Im, _sigmam, _counts = MR.data.merge()
-    nout = MR.data.mask_outliers(Im, outlier)
-    logger.info("    Removed {} outliers (>{} sigma)", nout, outlier)
+    nout = MR.data.mask_outliers(outlier)
+    o = MR.data.last_outliers
+    if o.get("unit") == "voxels":
+        logger.info(
+            "    Removed {} observations in {} outlier transits (|leave-one-out residual| >{} sigma; {} high, {} low)",
+            nout, o["high"] + o["low"], outlier, o["high"], o["low"],
+        )  # fmt: skip
+    else:
+        logger.info(
+            "    Removed {} outliers (|leave-one-out residual| >{} sigma; {} high, {} low)",
+            nout, outlier, o["high"], o["low"],
+        )  # fmt: skip
 
 
 def refine_offset_model(MR, offset_params):
@@ -273,41 +288,55 @@ def refine_absorption_model(MR, absorption_params):
         old_x2 = x2
 
 
-def load_data_for_scaling(*hkl_files, subsample=None, merge_isotropic=False):
-    """Load data from hkl files into a single HKLTable"""
+def load_data_for_scaling(*hkl_files, statistics="gaussian", partiality_cutoff=0.0, coverage_min=0.0):
+    """Load hkl tables (one batch per file), group symmetry-equivalent observations, mask singletons."""
+    P = profiling.PROFILER
     tabs = []
     for n, fn in enumerate(hkl_files):
-        tmp = loadobj(fn, "hkl_table")
-        if subsample is not None:
-            tmp = tmp[::subsample]
+        with P.step("load", file=fn):
+            tmp = loadobj(fn, "hkl_table")
         tmp.batch = n * np.ones_like(tmp.op)
         tabs.append(tmp)
 
-    hkl = HKLTable.concatenate(tabs)
+    with P.step("concatenate"):
+        hkl = HKLTable.concatenate(tabs)
 
     logger.info("Loaded {} reflections from {} file(s)", len(hkl), len(hkl_files))
 
-    if merge_isotropic:
-        # TODO: should bin width be a parameter?
-        # (here we use 0.001 as a default bin width)
-        logger.info("Grouping by scattering vector length (isotropic averaging)...")
-        index_map = np.floor(hkl.s * 1000).astype(np.uint16)
-    else:
-        logger.info("Grouping redundant observations...")
+    logger.info("Grouping redundant observations...")
+    with P.step("group"):
         _, index_map, _ = hkl.unique()
 
-    S = ScaledData(
-        hkl.intensity,
-        hkl.intensity_error,
-        index_map,
-        phi=hkl.phi,
-        s=hkl.s,
-        ix=hkl.ix,
-        iy=hkl.iy,
-        batch=hkl.batch,
-    )
+    from mdx2.scaling import ScaledData  # noqa: PLC0415 (imports numba)
 
-    nsingletons = S.mask_singletons()
+    extra = {}
+    if statistics == "poisson":
+        extra.update(poisson_columns(hkl, coverage_min))
+    partial = bragg_partials(hkl, partiality_cutoff)
+    if partial.any():
+        extra["fit_exclude"] = partial
+        logger.info(
+            "Leaving {} partial Bragg-centred observations out of the fits (rs_volume < {} x voxel volume)",
+            int(partial.sum()), partiality_cutoff,
+        )  # fmt: skip
+    with P.step("init_data"):
+        S = ScaledData(
+            hkl.intensity,
+            hkl.intensity_error,
+            index_map,
+            phi=hkl.phi,
+            s=hkl.s,
+            ix=hkl.ix,
+            iy=hkl.iy,
+            batch=hkl.batch,
+            **extra,
+        )
+    if statistics == "poisson":
+        logger.info("Poisson statistics: {} transits", S.nvoxels)
+        log_slivers(logger, S, coverage_min)
+
+    with P.step("mask_singletons"):
+        nsingletons = S.mask_singletons()
     if nsingletons > 0:
         logger.info("Masked {} singletons (reflections with only one observation)", nsingletons)
 
@@ -317,12 +346,21 @@ def load_data_for_scaling(*hkl_files, subsample=None, merge_isotropic=False):
 def run_scale(params):
     """Run the scale algorithm"""
 
-    S = load_data_for_scaling(*params.hkl)
+    profiling.PROFILER = P = profiling.Profiler(params.profile, params.profile_file)
 
+    S = load_data_for_scaling(
+        *params.hkl,
+        statistics=params.statistics,
+        partiality_cutoff=params.partiality_cutoff,
+        coverage_min=params.coverage_min,
+    )
+
+    from mdx2.parallel import set_threads  # noqa: PLC0415
+    from mdx2.scaling import BatchModelRefiner  # noqa: PLC0415
+
+    set_threads(params.nproc)  # threads start after loading and grouping (plain numpy), before the first kernel
     MR = BatchModelRefiner(S)
-
-    if params.nproc != 1:
-        logger.warning("Serial execution only, ignoring nproc value")
+    _instrument(MR, P)
 
     if params.scaling.enable:
         MR.add_scaling_models(
@@ -345,75 +383,66 @@ def run_scale(params):
             niy=params.detector.ny,
         )
 
-    # prescaling phase
-    if params.prescale.enable:
-        if params.prescale.subsample > 1:
-            subsample = params.prescale.subsample
-        else:
-            subsample = None
-        S_pre = load_data_for_scaling(*params.hkl, subsample=subsample, merge_isotropic=params.prescale.isotropic)
-        MR_pre = BatchModelRefiner(S_pre)
-        # transfer models to prescaling refiner
-        for model_refiner, model_refiner_pre in zip(MR.batch_refiners, MR_pre.batch_refiners):
-            model_refiner_pre.scaling.model = model_refiner.scaling.model
-            model_refiner_pre.offset.model = model_refiner.offset.model
-            model_refiner_pre.detector.model = model_refiner.detector.model
-            model_refiner_pre.absorption.model = model_refiner.absorption.model
-        # refine models on prescaling data
-        logger.info("Starting prescaling refinement...")
-        if params.prescale.scaling and params.scaling.enable:
-            logger.info("Optimizing scale vs. phi (b)...")
-            refine_scaling_model(MR_pre, params.scaling)
-            mask_outliers(MR_pre, params.scaling.outlier)
-        if params.prescale.offset and params.prescale.scaling and params.offset.enable and params.scaling.enable:
-            logger.info("Optimizing scaling and offset models together (b,c)...")
-            refine_scaling_and_offset_model(MR_pre, params.scaling, params.offset)
-            mask_outliers(MR_pre, params.offset.outlier)
-        if params.prescale.offset and params.offset.enable:
-            logger.info("Optimizing offset vs. phi and resolution (c)...")
-            refine_offset_model(MR_pre, params.offset)
-            mask_outliers(MR_pre, params.offset.outlier)
-        if params.prescale.detector and params.detector.enable:
-            logger.info("Optimizing scale vs. detector position (d)...")
-            refine_detector_model(MR_pre, params.detector)
-            mask_outliers(MR_pre, params.detector.outlier)
-        if params.prescale.absorption and params.absorption.enable:
-            logger.info("Optimizing scale vs. detector position and phi (a)...")
-            refine_absorption_model(MR_pre, params.absorption)
-            mask_outliers(MR_pre, params.absorption.outlier)
-        logger.info("Prescaling refinement completed")
-
     logger.info("Starting main scaling refinement...")
 
     if params.scaling.enable:
         logger.info("Optimizing scale vs. phi (b)...")
+        P.stage = "b"
         refine_scaling_model(MR, params.scaling)
         mask_outliers(MR, params.scaling.outlier)
 
     if params.scaling.enable and params.offset.enable:
         logger.info("Optimizing scaling and offset models together (b,c)...")
+        P.stage = "b,c"
         refine_scaling_and_offset_model(MR, params.scaling, params.offset)
         mask_outliers(MR, params.offset.outlier)
 
     if params.offset.enable:
         logger.info("Optimizing offset vs. phi and resolution (c)...")
+        P.stage = "c"
         refine_offset_model(MR, params.offset)
         mask_outliers(MR, params.offset.outlier)
 
     if params.detector.enable:
         logger.info("Optimizing scale vs. detector position (d)...")
+        P.stage = "d"
         refine_detector_model(MR, params.detector)
         mask_outliers(MR, params.detector.outlier)
 
     if params.absorption.enable:
         logger.info("Optimizing scale vs. detector position and phi (a)...")
+        P.stage = "a"
         refine_absorption_model(MR, params.absorption)
         mask_outliers(MR, params.absorption.outlier)
 
     logger.info("Refinement completed")
 
     logger.info("Saving scaling models...")
-    for model_refiner, fn in zip(MR.batch_refiners, params.outfile):
+    P.stage = None
+    with P.step("save"):
+        _save_models(MR, params.outfile)
+    P.summary()
+
+    logger.info("Scaling completed successfully")
+
+
+def _instrument(MR, P):
+    """Time the refiner's operations (no-op unless profiling is enabled)."""
+    for m, model in (
+        ("add_scaling_models", "b"),
+        ("add_offset_models", "c"),
+        ("add_absorption_models", "a"),
+        ("add_detector_model", "d"),
+    ):
+        P.wrap(MR, m, name="add_models", model=model)
+    for m in ("apply", "bfit", "afit", "cfit", "dfit"):
+        P.wrap(MR, m, name="fit_" + m[0] if m.endswith("fit") else m)
+    P.wrap(MR.data, "merge")
+    P.wrap(MR.data, "mask_outliers")
+
+
+def _save_models(MR, outfiles):
+    for model_refiner, fn in zip(MR.batch_refiners, outfiles):
         models = dict(
             scaling_model=model_refiner.scaling.model,
             detector_model=model_refiner.detector.model,
@@ -426,8 +455,6 @@ def run_scale(params):
             if model is not None:
                 saveobj(model, fn, name=name, append=file_created)
                 file_created = True
-
-    logger.info("Scaling completed successfully")
 
 
 # NOTE: parse_arguments is imported by the testing framework

@@ -1,13 +1,45 @@
+"""Scaling models and the scaling engine used by mdx2.scale.
+
+Models (ScalingModel b(phi), AbsorptionModel a(ix, iy, phi), OffsetModel c(s, phi), DetectorModel d(ix, iy)) are
+piecewise-linear on uniform control-point grids (InterpLin1/2/3) and are what scale files store. ScaledData and
+BatchModelRefiner implement mdx2's alternating least squares: models, grids (from the unmasked data), penalties, the
+lambda recipe alpha tr(A'A)/tr(B'B), the lsqr solve, chi2, the offset threshold / level shift and one-sided outlier
+masking. The passes over the observations are compiled multi-threaded kernels (mdx2._scaling_kernels): A'A, A'y and
+y'y for a fit are accumulated in ONE pass with each model's weights and targets computed inline, A'A as neighbour
+slots on the control-point grid; merging and masking are threaded; masked observations get zero weight. Threads:
+mdx2.parallel.set_threads. The previous implementation (mdx2 <= 1.0.5) is in tests/reference/scaling.py.
+"""
+
 import copy
 
+import numba as nb
 import numpy as np
 from nexusformat.nexus import NXdata, NXfield
 from scipy import sparse
+from scipy.sparse.linalg import lsqr
+from threadpoolctl import threadpool_limits
 
-try:
-    import xarray as xr
-except ImportError:
-    pass  # fail silently... xarray features still in development
+from mdx2._scaling_kernels import (
+    k_apply,
+    k_group_order,
+    k_merge,
+    k_merge_counts,
+    k_normal,
+    k_outliers_loo,
+    k_outliers_voxel,
+    k_sigma_pred,
+    k_split_half,
+    k_values,
+    k_voxel_stats,
+)
+from mdx2.parallel import check_count
+from mdx2.profiling import note
+
+
+def _xr():
+    import xarray as xr  # noqa: PLC0415 (only for to_xarray / plot: the command-line tools import this module)
+
+    return xr
 
 
 class InterpLin3:
@@ -363,7 +395,7 @@ class _BaseModel:
         self.u = val.reshape(self.shape, order="F")
 
     def plot(self, *args, **kwargs):
-        self.to_xarray.plot(*args, **kwargs)
+        return self.to_xarray().plot(*args, **kwargs)
 
     def copy(self):
         SM = copy.copy(self)
@@ -403,7 +435,7 @@ class ScalingModel(_BaseModel):
         return ScalingModel(nxdata.phi.nxvalue, nxdata.u.nxvalue)
 
     def to_xarray(self):
-        da = xr.DataArray(self.u, dims=("phi"), coords={"phi": self.x})
+        da = _xr().DataArray(self.u, dims=("phi",), coords={"phi": self.x})
         return da
 
     @staticmethod
@@ -448,7 +480,7 @@ class AbsorptionModel(_BaseModel):
         return AbsorptionModel(nxdata.ix.nxvalue, nxdata.iy.nxvalue, nxdata.phi.nxvalue, nxdata.u.nxvalue)
 
     def to_xarray(self):
-        da = xr.DataArray(self.u, dims=("ix", "iy", "phi"), coords={"ix": self.x, "iy": self.x, "phi": self.z})
+        da = _xr().DataArray(self.u, dims=("ix", "iy", "phi"), coords={"ix": self.x, "iy": self.y, "phi": self.z})
         return da
 
     @staticmethod
@@ -493,7 +525,7 @@ class OffsetModel(_BaseModel):
         return OffsetModel(nxdata.s.nxvalue, nxdata.phi.nxvalue, nxdata.u.nxvalue)
 
     def to_xarray(self):
-        da = xr.DataArray(self.u, dims=("s", "phi"), coords={"s": self.x, "phi": self.y})
+        da = _xr().DataArray(self.u, dims=("s", "phi"), coords={"s": self.x, "phi": self.y})
         return da
 
     @staticmethod
@@ -537,565 +569,528 @@ class DetectorModel(_BaseModel):
         return DetectorModel(nxdata.ix.nxvalue, nxdata.iy.nxvalue, nxdata.u.nxvalue)
 
     def to_xarray(self):
-        da = xr.DataArray(self.u, dims=("ix", "iy"), coords={"ix": self.x, "iy": self.x})
+        da = _xr().DataArray(self.u, dims=("ix", "iy"), coords={"ix": self.x, "iy": self.y})
         return da
 
     @staticmethod
     def from_xarray(da):
         x = da.coords["ix"].data
         y = da.coords["iy"].data
-        return AbsorptionModel(x, y, da.data)
+        return DetectorModel(x, y, da.data)
+
+
+KIND_B, KIND_A, KIND_C, KIND_D = 0, 1, 2, 3
+
+
+# ---- grid description ---------------------------------------------------------------------------------------------
+
+
+class _Grid:
+    """Uniform control-point grid of an mdx2 model (axes as in the model, Fortran order)."""
+
+    def __init__(self, axes):
+        # axes may be float32 (numpy >= 2 keeps float32 through np.linspace when the limits come from float32 data):
+        # judge uniformity at the precision the axis was stored in
+        eps = [
+            np.finfo(np.asarray(a).dtype).eps if np.issubdtype(np.asarray(a).dtype, np.floating) else 0.0 for a in axes
+        ]
+        self.axes = [np.asarray(a, dtype=np.float64) for a in axes]
+        for a, e in zip(self.axes, eps):
+            assert a.size >= 2, "mdx2 interpolation needs at least two control points per axis"
+            step = (a[-1] - a[0]) / (a.size - 1)
+            tol = 1e-9 * abs(step) + 16 * e * max(abs(a[0]), abs(a[-1]))
+            assert np.all(np.abs(np.diff(a) - step) <= tol), "non-uniform axis"
+        self.lo = np.array([a[0] for a in self.axes])
+        self.hi = np.array([a[-1] for a in self.axes])
+        self.N = np.array([a.size for a in self.axes], dtype=np.int64)
+        self.dw = (self.hi - self.lo) / (self.N - 1)
+        self.P = int(np.prod(self.N))
+        nd = self.N.size
+        K = 1 << nd
+        tab = np.zeros((K, K), dtype=np.int64)
+        for s in range(K):
+            for r in range(K):
+                tab[s, r] = sum((((r >> d) & 1) - ((s >> d) & 1) + 1) * 3**d for d in range(nd))
+        self.tab = tab
+        strides = np.cumprod([1] + list(self.N[:-1]))
+        offs = np.array(np.unravel_index(np.arange(3**nd), [3] * nd, order="F")).T - 1
+        self.delta = offs @ strides
+
+    def to_csr(self, slots):
+        rows = np.repeat(np.arange(self.P), slots.shape[1])
+        cols = rows + np.tile(self.delta, self.P)
+        v = slots.ravel()
+        ok = v != 0
+        return sparse.csr_matrix((v[ok], (rows[ok], cols[ok])), shape=(self.P, self.P))
+
+
+def _calc_points(x, dx=1, nx=None, integer_limits=True, x_min=None, x_max=None):
+    """mdx2 _ModelRefiner._calc_points."""
+    if x_min is None:
+        x_min = np.min(x)
+    if x_max is None:
+        x_max = np.max(x)
+    if integer_limits:
+        x_min = np.floor(x_min)
+        x_max = np.ceil(x_max)
+    if nx is None:
+        nx = np.round((x_max - x_min) / dx).astype(int) + 1
+    return np.linspace(x_min, x_max, nx)
+
+
+# ---- data ---------------------------------------------------------------------------------------------------------
 
 
 class ScaledData:
+    """Observations for scaling (same constructor and the methods mdx2.scale uses as mdx2.scaling.ScaledData).
+
+    Poisson statistics (counts given, with background_counts and exposure: I = (counts - background_counts) /
+    exposure, as written by mdx2.correct): merging sums counts (merge), fits weight observations by their predicted
+    counts (fit_sigma, IRLS: recomputed for every fit), and two-sided outlier rejection compares whole voxels, each
+    voxel's observations summed (voxel: a label that tells the voxels of a group apart, e.g. from op and batch).
+    Counts used as variances are floored at the counts expected without signal (background + E offset).
+    Otherwise (Gaussian, mdx2 <= 1.0.5): inverse-variance weights from sigma.
+
+    fit_exclude (bool array, optional): observations left out of the fits only (not of merging or outlier tests).
+    coverage, coverage_min (Poisson): each observation's reciprocal-space volume in voxel volumes (rs_volume x
+    prod(ndiv)); voxels whose summed coverage is below coverage_min (slivers: a corner of a voxel clipped by a module
+    gap or the detector edge, or grazed near the rotation axis) are masked as a whole, before anything else.
+    """
+
     def __init__(
-        self, I, sigma, ih, phi=None, ix=None, iy=None, s=None, batch=None, scale=None, offset=None, mask=None
-    ):
-        if scale is None:
-            scale = np.ones_like(I)
-        if offset is None:
-            offset = np.zeros_like(I)
-        if mask is None:
-            mask = np.isnan(I) | np.isnan(sigma) | (sigma == 0) | np.isinf(sigma)
-        if batch is None:
-            self._batches = [slice(0, len(I) + 1)]
-        else:  # batch is a sorted list of integers
-            if not np.all(batch[:-1] <= batch[1:]):  # must be sorted
-                raise ValueError
-            breakpoints = [0] + list(np.nonzero(np.diff(batch))[0] + 1) + [len(I) + 1]
-            starts = breakpoints[:-1]
-            stops = breakpoints[1:]
-            self._batches = [slice(start, stop) for start, stop in zip(starts, stops)]
-            # note: batch number is not saved! they are just stored sequentially in the list
-
-        if phi is None:
-            phi = np.full_like(I, np.nan)
-        if ix is None:
-            ix = np.full_like(I, np.nan)
-        if iy is None:
-            iy = np.full_like(I, np.nan)
-        if s is None:
-            s = np.full_like(I, np.nan)
-
-        self._I = I
-        self._sigma = sigma
-        self._ih = ih.astype(int)
-        self._phi = phi
-        self._ix = ix
-        self._iy = iy
-        self._s = s
-        self.scale = scale
-        self.offset = offset
-        self.mask = mask
-        self._ihmax = np.max(ih)
-
-    def __getitem__(self, ind):
-        dset = ScaledData(
-            self._I[ind],
-            self._sigma[ind],
-            self._ih[ind],
-            phi=self._phi[ind],
-            ix=self.ix[ind],
-            iy=self.iy[ind],
-            s=self.s[ind],
-            scale=self.scale[ind],
-            offset=self.offset[ind],
-            mask=self.mask[ind],
+        self, I, sigma, ih, phi=None, ix=None, iy=None, s=None, batch=None, scale=None, offset=None, mask=None,
+        counts=None, background_counts=None, exposure=None, voxel=None, fit_exclude=None, coverage=None,
+        coverage_min=0.0,
+    ):  # fmt: skip
+        n = len(I)
+        self._I, self._sigma = np.ascontiguousarray(I), np.ascontiguousarray(sigma)
+        self._ih = np.ascontiguousarray(ih, dtype=np.int64)
+        self._phi, self._ix, self._iy, self._s = (
+            np.ascontiguousarray(a) if a is not None else None for a in (phi, ix, iy, s)
         )
-        dset._ihmax = self._ihmax
-        # print('DEBUG: sliced dataset. Is scale a copy?',dset.scale.base is None)
-        return dset
+        if batch is None:
+            self._batches = [slice(0, n)]
+        else:
+            batch = np.asarray(batch)
+            edges = np.flatnonzero(np.diff(batch)) + 1
+            assert np.all(np.diff(batch) >= 0), "observations must be grouped by batch"
+            bounds = np.r_[0, edges, n]
+            self._batches = [slice(int(a), int(b)) for a, b in zip(bounds[:-1], bounds[1:])]
+        self.scale = np.ones(n) if scale is None else np.asarray(scale, dtype=np.float64)
+        self.offset = np.zeros(n) if offset is None else np.asarray(offset, dtype=np.float64)
+        self.poisson = counts is not None
+        if mask is None:
+            if self.poisson:  # zero counts (sigma 0) are valid observations
+                mask = np.isnan(self._I)
+            else:
+                sg = self._sigma
+                mask = np.isnan(self._I) | np.isnan(sg) | (sg == 0) | np.isinf(sg)
+        self.mask = np.ascontiguousarray(mask, dtype=np.bool_)
+        self._ihmax = int(self._ih.max())
+        self._order, self._gstart = k_group_order(self._ih, self._ihmax + 1)
+        self.fit_exclude = None if fit_exclude is None else np.ascontiguousarray(fit_exclude, dtype=np.bool_)
+        if self.poisson:
+            if background_counts is None or exposure is None or voxel is None:
+                raise ValueError("Poisson statistics need counts, background_counts, exposure and voxel")
+            self._C, self._bkg, self._expo = (np.ascontiguousarray(a) for a in (counts, background_counts, exposure))
+            ex = self._expo
+            self.mask |= np.isnan(self._C) | np.isnan(self._bkg) | ~(ex > 0) | np.isinf(ex)
+            vid, vgroup = self._voxels(np.asarray(voxel, dtype=np.int64))
+            G = self._ihmax + 1
+            self._coverage = None if coverage is None else np.asarray(coverage, dtype=np.float64)
+            self.n_slivers = np.zeros(G, np.int64)
+            self.sliver_voxels = self.sliver_observations = 0
+            if self._coverage is not None and coverage_min > 0:
+                vcov = np.bincount(vid, self._coverage, minlength=self.nvoxels)
+                sliver = vcov < coverage_min
+                rows = sliver[vid] & ~self.mask
+                self.mask |= sliver[vid]
+                self.n_slivers = np.bincount(vgroup, sliver, minlength=G).astype(np.int64)
+                self.sliver_voxels, self.sliver_observations = int(sliver.sum()), int(rows.sum())
 
-    def batches(self):
-        """generator that loops over batches, returning a ScaledData object for each"""
-        for sl in self._batches:
-            yield self[sl]
+    def coverage_sum(self, mask=None):
+        """Per group: summed coverage (voxel volumes) of the observations not masked (by `mask`, default self.mask);
+        None without coverage."""
+        if not self.poisson or self._coverage is None:
+            return None
+        mask = self.mask if mask is None else mask
+        return np.bincount(self._ih[~mask], self._coverage[~mask], minlength=self._ihmax + 1)
+
+    def count_sums(self, mask=None):
+        """Per group, over the observations not masked (by `mask`, default self.mask): sum of counts, sum of the
+        counts expected without signal (background + E offset) and sum of E = scale x exposure, as in the count-sum
+        merge (intensity = (counts - background) / E). None without Poisson columns."""
+        if not self.poisson:
+            return None
+        mask = self.mask if mask is None else mask
+        use = ~mask
+        ih = self._ih[use]
+        E = self.scale[use] * self._expo[use].astype(np.float64)
+        K = self._bkg[use].astype(np.float64) + E * self.offset[use]
+        G = self._ihmax + 1
+        return tuple(np.bincount(ih, w, minlength=G) for w in (self._C[use].astype(np.float64), K, E))
+
+    def _voxels(self, label):
+        """Voxels: observations with the same group and label, numbered group by group. Observations ordered by voxel
+        (vorder) with each voxel's start (vstart), and each group's first voxel (gvstart)."""
+        G = self._ihmax + 1
+        L = int(label.max()) + 1
+        vk, vid = np.unique(self._ih * L + label, return_inverse=True)
+        vid = vid.ravel()
+        self._vorder, self._vstart = k_group_order(vid, vk.size)
+        self._gvstart = np.zeros(G + 1, np.int64)
+        np.cumsum(np.bincount(vk // L, minlength=G), out=self._gvstart[1:])
+        self.nvoxels = int(vk.size)
+        return vid, vk // L  # voxel of each observation, group of each voxel
+
+    @property
+    def nchunk(self):
+        """Work chunks for the kernels: numba's current thread count (set by mdx2.scale after loading)."""
+        return nb.get_num_threads()
+
+    def __len__(self):
+        return len(self._I)
 
     @property
     def nbatches(self):
         return len(self._batches)
 
-    def _masked(self, arr):
-        return np.ma.MaskedArray(data=np.ma.getdata(arr), mask=self.mask, copy=False)
-
-    @property
-    def I(self):  # noqa: E743
-        # suppress divide-by-zero warning
-        old_settings = np.seterr(all="ignore")
-        val = self._masked(self._I / self.scale - self.offset)
-        np.seterr(**old_settings)
-        return val
-
-    @property
-    def sigma(self):
-        old_settings = np.seterr(all="ignore")
-        val = self._masked(self._sigma / self.scale)
-        np.seterr(**old_settings)
-        return val
-
-    @property
-    def ih(self):
-        return self._masked(self._ih)
-
-    @property
-    def phi(self):
-        return self._masked(self._phi)
-
-    @property
-    def ix(self):
-        return self._masked(self._ix)
-
-    @property
-    def iy(self):
-        return self._masked(self._iy)
-
-    @property
-    def s(self):
-        return self._masked(self._s)
-
-    def predict(self, Imerge):
-        return self._masked(self.scale * (Imerge[self._ih] + self.offset))
-
-    def copy(self):
-        SD = copy.copy(self)
-        SD.scale = copy.copy(self.scale)
-        SD.offset = copy.copy(self.offset)
-        SD.mask = copy.copy(self.mask)
-        return SD
-
-    def merge(self):
-        n = self._ihmax + 1
-        w = 1 / self.sigma.compressed() ** 2
-        Iw = self.I.compressed() * w
-        ind = self.ih.compressed()
-        counts = np.bincount(ind, minlength=n)
-        wm = np.bincount(ind, weights=w, minlength=n)
-        Im = np.bincount(ind, weights=Iw, minlength=n)
-        wm = np.ma.masked_where(counts == 0, wm, copy=False)
-        Im = np.ma.masked_where(counts == 0, Im, copy=False)
-        Im = Im / wm
-        sigmam = 1 / np.sqrt(wm)
-        return Im, sigmam, counts
-
     def mask_singletons(self):
-        """Mask out reflections that only have one observation"""
-        n = self._ihmax + 1
-        counts = np.bincount(self._ih, minlength=n, weights=~self.mask)
-        singletons = counts <= 1
-        is_singleton = singletons[self._ih] & ~(self.mask)
-        self.mask[is_singleton] = True  # apply singleton masks
-        return is_singleton.sum()
+        n = np.bincount(self._ih[~self.mask], minlength=self._ihmax + 1)
+        single = (n <= 1)[self._ih] & ~self.mask
+        self.mask |= single
+        return int(single.sum())
 
-    def mask_outliers(self, Im, nsigma):
-        resid = (self.scale * (Im[self._ih] + self.offset) - self._I) / self._sigma
-        isoutlier = (resid > nsigma) & ~(self.mask)
-        self.mask[isoutlier] = True  # apply outlier masks
-        return isoutlier.sum()
+    def merge(self, mask=None):
+        """Per group, the scaled observations not masked (by `mask`, default self.mask): count sum (Poisson) or
+        inverse-variance weighted mean (Gaussian). Returns Im, sigma_m (NaN for empty groups) and counts."""
+        mask = self.mask if mask is None else np.ascontiguousarray(mask, dtype=np.bool_)
+        G = self._ihmax + 1
+        Im, sigm, counts = np.empty(G), np.empty(G), np.empty(G, dtype=np.int64)
+        if self.poisson:
+            k_merge_counts(
+                self._gstart, self._order, mask, self._C, self._bkg, self._expo, self.scale, self.offset, Im, sigm,
+                counts,
+            )  # fmt: skip
+        else:
+            k_merge(self._gstart, self._order, mask, self._I, self._sigma, self.scale, self.offset, Im, sigm, counts)
+        check_count("mdx2.scaling merge", int(counts.sum()), int(np.count_nonzero(~mask)))
+        return Im, sigm, counts
+
+    @property
+    def fit_mask(self):
+        """Observations left out of the fits: masked or in fit_exclude."""
+        return self.mask if self.fit_exclude is None else self.mask | self.fit_exclude
+
+    def fit_sigma(self, Im):
+        """Standard errors that weight the fits: from the predicted counts at the merged values Im, with the current
+        scale and offset (Poisson), or sigma (Gaussian)."""
+        if not self.poisson:
+            return self._sigma
+        out = np.empty(len(self))
+        k_sigma_pred(
+            self.fit_mask, self._ih, np.asarray(Im, dtype=np.float64), self._bkg, self._expo, self.scale, self.offset,
+            out, self.nchunk,
+        )  # fmt: skip
+        return out
+
+    def voxel_stats(self, Im, mask=None):
+        """Poisson: per group, voxels with observations not masked (by `mask`, default self.mask) and the reduced
+        chi-squared of their summed counts about Im (NaN with fewer than two voxels)."""
+        mask = self.mask if mask is None else np.ascontiguousarray(mask, dtype=np.bool_)
+        G = self._ihmax + 1
+        nvox, chi2 = np.empty(G, np.int64), np.empty(G)
+        k_voxel_stats(
+            self._gvstart, self._vstart, self._vorder, mask, self._C, self._bkg, self._expo, self.scale,
+            self.offset, np.asarray(Im, dtype=np.float64), nvox, chi2,
+        )  # fmt: skip
+        return nvox, chi2
+
+    def weights(self):
+        """Inverse variances of the scaled observations, (scale / sigma)^2; 0 where masked."""
+        with np.errstate(divide="ignore", invalid="ignore"):
+            w = (self.scale / self._sigma) ** 2
+        w[self.mask] = 0.0
+        return w
+
+    def split_half(self, w, jitter, flips):
+        """mdx2.merge's weighted random half split: within each group, observations in random order (by `jitter`)
+        go to the first half once their cumulative weight `w` passes half the group's total, swapped where
+        `flips[group]` is set. Returns a boolean array (True = first half)."""
+        out = np.empty(len(self), dtype=np.bool_)
+        k_split_half(
+            self._gstart,
+            self._order,
+            np.ascontiguousarray(jitter, dtype=np.float64),
+            np.ascontiguousarray(w, dtype=np.float64),
+            np.ascontiguousarray(flips, dtype=np.int64),
+            out,
+        )
+        return out
+
+    def mask_outliers(self, nsigma, max_rounds=1):
+        """Mask outliers (two-sided); returns how many.
+
+        Per group, the observation with the largest leave-one-out residual |r| (against the weighted mean of the
+        others, with both variances; sums from the current scale and offset) if |r| > nsigma; both observations of a
+        pair. Repeated within each group until none is left or for max_rounds rounds (1: at most one per group). In
+        self.last_outliers: counts above / below the others' mean, the most rounds any group needed ("rounds"), and
+        the groups still finding outliers after max_rounds ("capped", indices). Poisson statistics: whole transits,
+        compared in count space. (mdx2 <= 1.0.5 masked observations below the merged value only, in one pass.)
+        """
+        if max_rounds < 1:
+            raise ValueError(f"max_rounds must be >= 1, got {max_rounds}")
+        G = self._ihmax + 1
+        nhigh, nlow, nrounds = (np.empty(G, dtype=np.int64) for _ in range(3))
+        capped = np.empty(G, dtype=np.int8)
+        before = self.count()
+        if self.poisson:  # whole voxels, count space; high / low count voxels
+            k_outliers_voxel(
+                self._gvstart, self._vstart, self._vorder, self.mask, self._C, self._bkg, self._expo, self.scale,
+                self.offset, float(nsigma), int(max_rounds), nhigh, nlow, nrounds, capped,
+            )  # fmt: skip
+            n = before - self.count()
+            self.last_outliers = dict(
+                high=int(nhigh.sum()), low=int(nlow.sum()), total=n, rounds=int(nrounds.max(initial=0)),
+                capped=np.flatnonzero(capped), unit="voxels", nhigh=nhigh, nlow=nlow,
+            )  # fmt: skip
+            return n
+        k_outliers_loo(
+            self._gstart,
+            self._order,
+            self.mask,
+            self._I,
+            self._sigma,
+            self.scale,
+            self.offset,
+            float(nsigma),
+            int(max_rounds),
+            nhigh,
+            nlow,
+            nrounds,
+            capped,
+        )
+        n = before - self.count()
+        self.last_outliers = dict(
+            high=int(nhigh.sum()),
+            low=int(nlow.sum()),
+            total=n,
+            rounds=int(nrounds.max(initial=0)),
+            capped=np.flatnonzero(capped),
+            unit="observations",
+            nhigh=nhigh,
+            nlow=nlow,
+        )
+        return n
+
+    def count(self, sl=slice(None)):
+        return int(np.count_nonzero(~self.mask[sl]))
 
 
-class _ModelRefiner:
-    def __init__(self, data, model=None):
-        self.data = data
+# ---- refiner ------------------------------------------------------------------------------------------------------
+
+
+class _Term:
+    """One model (b, a, c or d) on one batch (or all data for d)."""
+
+    def __init__(self, model, coords, rows, penalties):
         self.model = model
-        self._value = None  # cached value of the interpolated model at datapoints
+        self.grid = _Grid(self._axes(model))
+        self.coords = coords  # tuple of coordinate arrays (full length)
+        self.nd = len(coords)
+        self.x = tuple(coords) + (coords[0],) * (3 - len(coords))  # x0, x1, x2 (unused axes: placeholders)
+        self.rows = rows  # slice of observations
+        self.BB = [(B.T @ B).tocsr() for B in penalties]
 
-    def calc_scale_offset(self, a=None, b=None, c=None, d=None):
-        scale = np.ones_like(self.data._I, dtype=np.double)
-        offset = np.zeros_like(scale)
-        if a is None:
-            a = 1.0
-        if b is None:
-            b = 1.0
-        if c is None:
-            c = 0.0
-        if d is None:
-            d = 1.0
-        scale *= a * b * d
-        offset += c / b
-        return scale, offset
-
-    def _calc_points(self, x, dx=1, nx=None, integer_limits=True, x_min=None, x_max=None):
-        if x_min is None:
-            x_min = np.min(x)
-        if x_max is None:
-            x_max = np.max(x)
-        if integer_limits:
-            x_min = np.floor(x_min)
-            x_max = np.ceil(x_max)
-        if nx is None:
-            nx = np.round((x_max - x_min) / dx).astype(int) + 1
-        return np.linspace(x_min, x_max, nx)
-
-    def add_model(self, *args, **kwargs):
-        raise NotImplementedError
-
-    def calc_problem(self, Imerge, **kwargs):
-        raise NotImplementedError
-
-    def fit(self, Imerge, **kwargs):
-        raise NotImplementedError
-
-    @property
-    def value(self):
-        if self._value is None:
-            self._value = self.calc_value()
-        return self._value
-
-    def refine(self, Imerge, *args, **kwargs):
-        ufit, x2 = self.fit(Imerge, *args, **kwargs)
-        self.model.set_u(ufit)
-        self._value = None  # trigger re-calculation when requested
-        return x2
+    @staticmethod
+    def _axes(m):
+        if isinstance(m, ScalingModel):
+            return [m.x]
+        if isinstance(m, AbsorptionModel):
+            return [m.x, m.y, m.z]
+        return [m.x, m.y]  # OffsetModel (s, phi), DetectorModel (ix, iy)
 
 
-class ScalingModelRefiner(_ModelRefiner):
-    def add_model(self, dphi=1, nearest_degree=True, nphi=None):
-        phi_points = self._calc_points(self.data.phi, dx=dphi, integer_limits=nearest_degree, nx=nphi)
-        self.model = ScalingModel(phi_points)
-        return self
+class _BatchView:
+    """What mdx2.scale's saving loop reads from each batch refiner."""
 
-    def calc_value(self):
-        if self.model is None:
-            return 1.0
-        return self.model.interp(self.data._phi)
+    class _M:
+        def __init__(self, model):
+            self.model = model
 
-    def calc_problem(self, Imerge, a=None, c=None, d=None):
-        A0, B = self.model.interp_matrices(
-            self.data.phi.compressed(),
+    def __init__(self, terms):
+        self.scaling, self.absorption, self.offset, self.detector = (
+            self._M(terms.get(k)) for k in ("b", "a", "c", "d")
         )
-
-        # compute predicted intensities a = b = d = 1, c = 0
-        tmp = self.data.copy()
-        tmp.scale, tmp.offset = self.calc_scale_offset()
-        Ipred = tmp.predict(Imerge).compressed()
-
-        # compute scaled intensities with b = 1
-        tmp.scale, tmp.offset = self.calc_scale_offset(a=a, c=c, d=d)
-        I = tmp.I.compressed()
-        sigma = tmp.sigma.compressed()
-
-        # compute fitting matrices
-        A = sparse.diags(Ipred / sigma) @ A0
-        y = I / sigma
-        AA = A.T @ A
-        BB = B.T @ B
-        Ay = A.T @ y
-        yy = np.sum(y**2)
-        return AA, BB, Ay, yy
-
-    def fit(self, Imerge, alpha_mult, a=None, c=None, d=None):
-        AA, BB, Ay, yy = self.calc_problem(Imerge, a=a, c=c, d=d)
-        alpha = alpha_mult * AA.trace() / BB.trace()
-        G = AA + alpha * BB
-        if sparse.issparse(G):
-            ufit = sparse.linalg.lsqr(G, Ay)[0]
-        else:
-            ufit = np.linalg.lstsq(G, Ay, rcond=None)[0]
-        x2 = ufit @ AA @ ufit - 2 * ufit @ Ay + yy
-        x2 = x2 / self.data.ih.count()
-        return ufit, x2
-
-
-class AbsorptionModelRefiner(_ModelRefiner):
-    def add_model(self, dphi=10, nearest_degree=True, nphi=None, nix=20, dix=None, niy=20, diy=None):
-        phi_points = self._calc_points(self.data.phi, dx=dphi, integer_limits=nearest_degree, nx=nphi)
-        ix_points = self._calc_points(self.data.ix, dx=dix, integer_limits=True, nx=nix)
-        iy_points = self._calc_points(self.data.iy, dx=diy, integer_limits=True, nx=niy)
-        self.model = AbsorptionModel(ix_points, iy_points, phi_points)
-
-    def calc_value(self):
-        if self.model is None:
-            return 1.0
-        return self.model.interp(self.data._ix, self.data._iy, self.data._phi)
-
-    def calc_problem(self, Imerge, b=None, c=None, d=None):
-        A0, Bxy, Bz = self.model.interp_matrices(
-            self.data.ix.compressed(),
-            self.data.iy.compressed(),
-            self.data.phi.compressed(),
-        )
-
-        # compute predicted intensities a = 1
-        tmp = self.data.copy()
-        tmp.scale, tmp.offset = self.calc_scale_offset(b=b, c=c, d=d)
-        Ipred = tmp.predict(Imerge).compressed()
-
-        # compute scaled intensities with a = b = d = 1, c = 0
-        tmp.scale, tmp.offset = self.calc_scale_offset()
-        I = tmp.I.compressed()
-        sigma = tmp.sigma.compressed()
-
-        # compute fitting matrices
-        A = sparse.diags(Ipred / sigma) @ A0
-        y = I / sigma
-        AA = A.T @ A
-        BBxy = Bxy.T @ Bxy
-        BBz = Bz.T @ Bz
-        Ay = A.T @ y
-        yy = np.sum(y**2)
-
-        return AA, BBxy, BBz, Ay, yy
-
-    def fit(self, Imerge, alpha_xy_mult, alpha_z_mult, b=None, c=None, d=None):
-        AA, BBxy, BBz, Ay, yy = self.calc_problem(Imerge, b=b, c=c, d=d)
-        alpha_xy = alpha_xy_mult * AA.trace() / BBxy.trace()
-        alpha_z = alpha_z_mult * AA.trace() / BBz.trace()
-        G = AA + alpha_xy * BBxy + alpha_z * BBz
-        if sparse.issparse(G):
-            ufit = sparse.linalg.lsqr(G, Ay)[0]
-        else:
-            ufit = np.linalg.lstsq(G, Ay, rcond=None)[0]
-        x2 = ufit @ AA @ ufit - 2 * ufit @ Ay + yy
-        x2 = x2 / self.data.ih.count()
-        self.model.set_u(ufit)
-        return ufit, x2
-
-
-class OffsetModelRefiner(_ModelRefiner):
-    def add_model(self, dphi=2.5, nearest_degree=True, nphi=None, ns=31, ds=None):
-        phi_points = self._calc_points(self.data.phi, dx=dphi, integer_limits=nearest_degree, nx=nphi)
-        s_points = self._calc_points(self.data.s, dx=ds, integer_limits=False, nx=ns)
-        self.model = OffsetModel(s_points, phi_points)
-        return self
-
-    def calc_value(self):
-        if self.model is None:
-            return 0.0
-        return self.model.interp(self.data._s, self.data._phi)
-
-    def calc_problem(self, Imerge, a=None, b=None, d=None):
-        A0, Bx, By = self.model.interp_matrices(
-            self.data.s.compressed(),
-            self.data.phi.compressed(),
-        )
-
-        # compute predicted intensities a = 1, c = 0
-        tmp = self.data.copy()
-        tmp.scale, tmp.offset = self.calc_scale_offset(b=b)
-        Ipred = tmp.predict(Imerge).compressed()
-
-        # compute scaled intensities with b = 1 and c = 0
-        tmp.scale, tmp.offset = self.calc_scale_offset(a=a, d=d)
-        I = tmp.I.compressed()
-        sigma = tmp.sigma.compressed()
-
-        # compute fitting matrices
-        A = sparse.diags(1 / sigma) @ A0
-        y = (I - Ipred) / sigma
-        AA = A.T @ A
-        BBx = Bx.T @ Bx
-        BBy = By.T @ By
-        Ay = A.T @ y
-        yy = np.sum(y**2)
-        H = sparse.eye(A.shape[1])
-        return AA, BBx, BBy, H, Ay, yy
-
-    def fit(self, Imerge, alpha_x_mult, alpha_y_mult, alpha_c_mult, min_c, a=None, b=None, d=None):
-        AA, BBx, BBy, H, Ay, yy = self.calc_problem(Imerge, a=a, b=b, d=d)
-        alpha_x = alpha_x_mult * AA.trace() / BBx.trace()
-        alpha_y = alpha_y_mult * AA.trace() / BBy.trace()
-        # alpha_c = alpha_c_mult*AA.trace()/H.trace()
-        alpha_c = alpha_c_mult * np.max(AA.diagonal()) / np.max(H.diagonal())
-        G = AA + alpha_x * BBx + alpha_y * BBy + alpha_c * H
-        if sparse.issparse(G):
-            ufit = sparse.linalg.lsqr(G, Ay)[0]
-        else:
-            ufit = np.linalg.lstsq(G, Ay, rcond=None)[0]
-        x2 = ufit @ AA @ ufit - 2 * ufit @ Ay + yy
-        x2 = x2 / self.data.ih.count()
-        if min_c is not None:
-            ufit[ufit < min_c] = min_c  # apply threshold
-            ufit += min_c - np.min(ufit)  # level shift
-
-        return ufit, x2
-
-
-class DetectorModelRefiner(_ModelRefiner):
-    def add_model(self, nix=20, dix=None, niy=20, diy=None):
-        ix_points = self._calc_points(self.data.ix, dx=dix, integer_limits=True, nx=nix)
-        iy_points = self._calc_points(self.data.iy, dx=diy, integer_limits=True, nx=niy)
-        self.model = DetectorModel(ix_points, iy_points)
-
-    def calc_value(self):
-        if self.model is None:
-            return 1.0
-        return self.model.interp(self.data._ix, self.data._iy)
-
-    def calc_problem(self, Imerge, a=None, b=None, c=None):
-        A0, B = self.model.interp_matrices(
-            self.data.ix.compressed(),
-            self.data.iy.compressed(),
-        )
-
-        # compute predicted intensities d = 1
-        tmp = self.data.copy()
-        tmp.scale, tmp.offset = self.calc_scale_offset(a=a, b=b, c=c)
-        Ipred = tmp.predict(Imerge).compressed()
-
-        # compute scaled intensities with a = b = d = 1, c = 0
-        tmp.scale, tmp.offset = self.calc_scale_offset()
-        I = tmp.I.compressed()
-        sigma = tmp.sigma.compressed()
-
-        # compute fitting matrices
-        A = sparse.diags(Ipred / sigma) @ A0
-        y = I / sigma
-        AA = A.T @ A
-        BB = B.T @ B
-        Ay = A.T @ y
-        yy = np.sum(y**2)
-
-        return AA, BB, Ay, yy
-
-    def fit(self, Imerge, alpha_mult, a=None, b=None, c=None):
-        AA, BB, Ay, yy = self.calc_problem(Imerge, a=a, b=b, c=c)
-        alpha = alpha_mult * AA.trace() / BB.trace()
-        G = AA + alpha * BB
-        if sparse.issparse(G):
-            ufit = sparse.linalg.lsqr(G, Ay)[0]
-        else:
-            ufit = np.linalg.lstsq(G, rcond=None)[0]
-        x2 = ufit @ AA @ ufit - 2 * ufit @ Ay + yy
-        x2 = x2 / self.data.ih.count()
-        return ufit, x2
-
-
-class CombinedModelRefiner:
-    def __init__(self, data, scaling_model=None, absorption_model=None, offset_model=None, detector_model=None):
-        self.data = data
-        self.scaling = ScalingModelRefiner(data, scaling_model)
-        self.absorption = AbsorptionModelRefiner(data, absorption_model)
-        self.offset = OffsetModelRefiner(data, offset_model)
-        self.detector = DetectorModelRefiner(data, detector_model)
-
-    @property
-    def a(self):
-        return self.absorption.value
-
-    @property
-    def b(self):
-        return self.scaling.value
-
-    @property
-    def c(self):
-        return self.offset.value
-
-    @property
-    def d(self):
-        return self.detector.value
-
-    def calc_scale_offset(self):
-        scale = np.ones_like(self.data._I, dtype=np.double)
-        offset = np.zeros_like(scale)
-        a = self.a
-        b = self.b
-        c = self.c
-        d = self.d
-        scale *= a * b * d
-        offset += c / b
-        return scale, offset
-
-    def apply(self):
-        """apply the scaling model to the data"""
-        self.data.scale[:], self.data.offset[:] = self.calc_scale_offset()
-
-    def bfit(self, *args, **kwargs):
-        return self.scaling.refine(*args, a=self.a, c=self.c, d=self.d, **kwargs)
-
-    def afit(self, *args, **kwargs):
-        return self.absorption.refine(*args, b=self.b, c=self.c, d=self.d, **kwargs)
-
-    def dfit(self, *args, **kwargs):
-        return self.detector.refine(*args, a=self.a, b=self.b, c=self.c, **kwargs)
-
-    def cfit(self, *args, **kwargs):
-        return self.offset.refine(*args, a=self.a, b=self.b, d=self.d, **kwargs)
 
 
 class BatchModelRefiner:
-    def __init__(self, data, scaling_models=None, absorption_models=None, offset_models=None, detector_model=None):
+    def __init__(self, data):
         self.data = data
-        self._batch_refiners = []
+        nb_ = data.nbatches
+        self.terms = [dict() for _ in range(nb_)]  # per batch: "b", "a", "c" -> _Term
+        self.dterm = None
+        n = len(data)
+        self.vals = dict(a=np.ones(n), b=np.ones(n), c=np.zeros(n), d=np.ones(n))
 
-        if scaling_models is None:
-            scaling_models = [None] * self.data.nbatches
-        if absorption_models is None:
-            absorption_models = [None] * self.data.nbatches
-        if offset_models is None:
-            offset_models = [None] * self.data.nbatches
+    # -- models (control points as mdx2: from the unmasked data of each batch; detector from all data) --
 
-        for ds, sm, am, om in zip(self.data.batches(), scaling_models, absorption_models, offset_models):
-            self._batch_refiners.append(CombinedModelRefiner(ds, sm, am, om, detector_model))
+    def _unmasked(self, arr, sl):
+        return arr[sl][~self.data.mask[sl]]
 
-        self.detector = DetectorModelRefiner(data, detector_model)
+    def add_scaling_models(self, dphi=1, nearest_degree=True, nphi=None):
+        D = self.data
+        for k, sl in enumerate(D._batches):
+            m = ScalingModel(_calc_points(self._unmasked(D._phi, sl), dx=dphi, integer_limits=nearest_degree, nx=nphi))
+            L = InterpLin1(m.x[:1], m.x)
+            self._add(k, "b", m, (D._phi,), sl, [L.B], init=1.0)
+
+    def add_offset_models(self, dphi=2.5, nearest_degree=True, nphi=None, ns=31, ds=None):
+        D = self.data
+        for k, sl in enumerate(D._batches):
+            phi = _calc_points(self._unmasked(D._phi, sl), dx=dphi, integer_limits=nearest_degree, nx=nphi)
+            s = _calc_points(self._unmasked(D._s, sl), dx=ds, integer_limits=False, nx=ns)
+            m = OffsetModel(s, phi)
+            L = InterpLin2(m.x[:1], m.y[:1], m.x, m.y)
+            self._add(k, "c", m, (D._s, D._phi), sl, [L.Bx, L.By], init=0.0)
+
+    def add_absorption_models(self, dphi=10, nearest_degree=True, nphi=None, nix=20, dix=None, niy=20, diy=None):
+        D = self.data
+        for k, sl in enumerate(D._batches):
+            phi = _calc_points(self._unmasked(D._phi, sl), dx=dphi, integer_limits=nearest_degree, nx=nphi)
+            ix = _calc_points(self._unmasked(D._ix, sl), dx=dix, integer_limits=True, nx=nix)
+            iy = _calc_points(self._unmasked(D._iy, sl), dx=diy, integer_limits=True, nx=niy)
+            m = AbsorptionModel(ix, iy, phi)
+            L = InterpLin3(m.x[:1], m.y[:1], m.z[:1], m.x, m.y, m.z)
+            self._add(k, "a", m, (D._ix, D._iy, D._phi), sl, [L.Bxy, L.Bz], init=1.0)
+
+    def add_detector_model(self, nix=20, dix=None, niy=20, diy=None):
+        D = self.data
+        allrows = slice(0, len(D))
+        ix = _calc_points(self._unmasked(D._ix, allrows), dx=dix, integer_limits=True, nx=nix)
+        iy = _calc_points(self._unmasked(D._iy, allrows), dx=diy, integer_limits=True, nx=niy)
+        m = DetectorModel(ix, iy)
+        L = InterpLin2(m.x[:1], m.y[:1], m.x, m.y)
+        self.dterm = _Term(m, (D._ix, D._iy), allrows, [L.B])
+        m.set_u(np.ones(self.dterm.grid.P))
+        self._update_values("d", self.dterm)
+
+    def _add(self, k, name, model, coords, sl, penalties, init):
+        t = _Term(model, coords, sl, penalties)
+        model.set_u(np.full(t.grid.P, init))
+        self.terms[k][name] = t
+        self._update_values(name, t)
+
+    def _update_values(self, name, t):
+        g = t.grid
+        u = np.ascontiguousarray(t.model.u.ravel(order="F"), dtype=np.float64)
+        k_values(
+            t.nd, *t.x, g.lo, g.hi, g.lo, g.dw, g.N, u, t.rows.start, t.rows.stop, self.vals[name], self.data.nchunk
+        )
 
     @property
     def batch_refiners(self):
-        """Access individual batch model refiners.
+        views = []
+        for terms in self.terms:
+            models = {k: t.model for k, t in terms.items()}
+            if self.dterm is not None:
+                models["d"] = self.dterm.model
+            views.append(_BatchView(models))
+        return iter(views)
 
-        Returns an iterator over CombinedModelRefiner instances, one per batch.
-        This allows external code to iterate over refiners or access their models
-        without directly coupling to the internal _batch_refiners implementation.
+    _COORDS = dict(b=("_phi",), a=("_ix", "_iy", "_phi"), c=("_s", "_phi"), d=("_ix", "_iy"))
 
-        Example:
-            for refiner in batch_model_refiner.batch_refiners:
-                model = refiner.scaling.model
-        """
-        return iter(self._batch_refiners)
+    def set_model(self, k, name, model):
+        """Use a given model (e.g. from a scale file) on batch k: name "b" (scaling), "a" (absorption), "c" (offset)
+        or "d" (detector, per batch as in mdx2.merge). Values update at once; apply() then sets scale and offset."""
+        D = self.data
+        t = _Term(model, tuple(getattr(D, a) for a in self._COORDS[name]), D._batches[k], [])
+        self.terms[k][name] = t
+        self._update_values(name, t)
 
-    def add_scaling_models(self, *args, **kwargs):
-        [br.scaling.add_model(*args, **kwargs) for br in self._batch_refiners]
-
-    def add_offset_models(self, *args, **kwargs):
-        [br.offset.add_model(*args, **kwargs) for br in self._batch_refiners]
-
-    def add_absorption_models(self, *args, **kwargs):
-        [br.absorption.add_model(*args, **kwargs) for br in self._batch_refiners]
-
-    def add_detector_model(self, *args, **kwargs):
-        tmp = DetectorModelRefiner(self.data)
-        tmp.add_model(*args, **kwargs)
-        self.detector = tmp
-        for br in self._batch_refiners:
-            br.detector.model = self.detector.model
-
-    def bfit(self, *args, **kwargs):
-        x2 = [br.bfit(*args, **kwargs) for br in self._batch_refiners]
-        return np.mean(x2)
-
-    def afit(self, *args, **kwargs):
-        x2 = [br.afit(*args, **kwargs) for br in self._batch_refiners]
-        return np.mean(x2)
-
-    def cfit(self, *args, **kwargs):
-        x2 = [br.cfit(*args, **kwargs) for br in self._batch_refiners]
-        return np.mean(x2)
-
-    @property
-    def a(self):
-        vals = []
-        for br in self._batch_refiners:
-            vals.append(br.a * np.ones_like(br.data._I, dtype=np.double))
-        return np.concatenate(vals)
-
-    @property
-    def b(self):
-        vals = []
-        for br in self._batch_refiners:
-            vals.append(br.b * np.ones_like(br.data._I, dtype=np.double))
-        return np.concatenate(vals)
-
-    @property
-    def c(self):
-        vals = []
-        for br in self._batch_refiners:
-            vals.append(br.c * np.ones_like(br.data._I, dtype=np.double))
-        return np.concatenate(vals)
-
-    def dfit(self, *args, **kwargs):
-        for br in self._batch_refiners:
-            br.detector._value = None  # trigger re-compute on next apply
-        return self.detector.refine(*args, a=self.a, b=self.b, c=self.c, **kwargs)
+    # -- apply / fits ------------------------------------------------------------------------------------------------
 
     def apply(self):
-        [br.apply() for br in self._batch_refiners]
+        v = self.vals
+        k_apply(v["a"], v["b"], v["c"], v["d"], self.data.scale, self.data.offset, self.data.nchunk)
+
+    def _fit(self, kind, t, Im, alphas, ridge=None):
+        D, v, g = self.data, self.vals, t.grid
+        fmask = D.fit_mask
+        sigma = D.fit_sigma(Im)
+        slots, Ay, yy, count = k_normal(
+            kind,
+            t.nd,
+            *t.x,
+            g.lo,
+            g.hi,
+            g.lo,
+            g.dw,
+            g.N,
+            g.tab,
+            t.rows.start,
+            t.rows.stop,
+            fmask,
+            D._I,
+            sigma,
+            D._ih,
+            np.asarray(Im, dtype=np.float64),
+            v["a"],
+            v["b"],
+            v["c"],
+            v["d"],
+            D.nchunk,
+        )
+        check_count("mdx2.scaling fit", int(count), int(np.count_nonzero(~fmask[t.rows])))
+        AA = g.to_csr(slots)
+        trAA = AA.diagonal().sum()
+        G = AA.copy()
+        for a_mult, BB in zip(alphas, t.BB):
+            G = G + (a_mult * trAA / BB.diagonal().sum()) * BB
+        if ridge is not None:  # mdx2 offset: alpha_c * max(diag(A'A)) * I
+            G = G + ridge * np.max(AA.diagonal()) * sparse.eye(g.P)
+        with threadpool_limits(limits=1, user_api="blas"):  # lsqr's vector operations are tiny: no BLAS threads
+            res = lsqr(G, Ay)
+        u = res[0]
+        note(lsqr_iters=int(res[2]), n_params=int(g.P), nnz_G=int(G.nnz))
+        x2 = (u @ (AA @ u) - 2 * u @ Ay + yy) / count
+        return u, x2
+
+    def _set(self, name, t, u):
+        t.model.set_u(u)
+        self._update_values(name, t)
+
+    def bfit(self, Imerge, alpha_mult):
+        x2 = []
+        for terms in self.terms:
+            t = terms["b"]
+            u, x = self._fit(KIND_B, t, Imerge, [alpha_mult])
+            self._set("b", t, u)
+            x2.append(x)
+        return np.mean(x2)
+
+    def afit(self, Imerge, alpha_xy_mult, alpha_z_mult):
+        x2 = []
+        for terms in self.terms:
+            t = terms["a"]
+            u, x = self._fit(KIND_A, t, Imerge, [alpha_xy_mult, alpha_z_mult])
+            self._set("a", t, u)
+            x2.append(x)
+        return np.mean(x2)
+
+    def cfit(self, Imerge, alpha_x_mult, alpha_y_mult, alpha_c_mult, min_c):
+        x2 = []
+        for terms in self.terms:
+            t = terms["c"]
+            u, x = self._fit(KIND_C, t, Imerge, [alpha_x_mult, alpha_y_mult], ridge=alpha_c_mult)
+            if min_c is not None:  # mdx2: threshold, then level shift
+                u[u < min_c] = min_c
+                u += min_c - np.min(u)
+            self._set("c", t, u)
+            x2.append(x)
+        return np.mean(x2)
+
+    def dfit(self, Imerge, alpha_mult):
+        u, x2 = self._fit(KIND_D, self.dterm, Imerge, [alpha_mult])
+        self._set("d", self.dterm, u)
+        return x2

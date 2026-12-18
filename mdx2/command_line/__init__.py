@@ -9,6 +9,8 @@ from joblib import effective_n_jobs
 from loguru import logger
 from simple_parsing import ArgumentGenerationMode, ArgumentParser, NestedMode
 
+from mdx2.parallel import check_nproc
+
 
 def log_parallel_backend(parallel):
     """
@@ -68,6 +70,12 @@ def make_argument_parser(params_class, description):
         )
         parser.add_arguments(params_class, dest="parameters")
         opts = parser.parse_args(args)
+        nproc = getattr(opts.parameters, "nproc", None)
+        if nproc is not None:
+            try:
+                check_nproc(nproc)
+            except ValueError as e:
+                parser.error(str(e))
         return opts.parameters
 
     return parse_arguments

@@ -1,4 +1,4 @@
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.10519719.svg)](https://doi.org/10.5281/zenodo.10519719)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.10519718.svg)](https://doi.org/10.5281/zenodo.10519718)
 [![Anaconda-Server Badge](https://anaconda.org/conda-forge/mdx2/badges/version.svg)](https://anaconda.org/conda-forge/mdx2)
 
 # *mdx2*: macromolecular diffuse scattering data reduction in python
@@ -9,36 +9,19 @@ New here? Have a look at our recent [Blog post](https://prismscience.org/researc
 
 - Introductory walkthrough using a small insulin dataset: [examples/insulin-tutorial](examples/insulin-tutorial/README.md)
 - Scripts and notebooks to regenerate the figures from Meisburger & Ando, Acta Cryst. D (2024): [examples/insulin-multi-crystal](examples/insulin-multi-crystal).
-- External repo that batch reprocesses Mac1 datasets for an upcoming article: [github.com/prism-science/diffuse-processing-mac1-east-west](https://github.com/prism-science/diffuse-processing-mac1-east-west)
+- External repo that batch reprocesses the Mac1 datasets in Zielinski et al., The Stacks (2026): [github.com/prism-science/diffuse-processing-mac1-east-west](https://github.com/prism-science/diffuse-processing-mac1-east-west)
 
 ## Versions
 
-### Version 1.0.5
+### What's new in 2.0
 
-A minor update to prepare the CLI for pipeline integration. Previous versions had to be invoked from the working directory. This version allows arbitrary directories to be set for all input and output files.
+- **Much faster.** The slow steps run compiled, multi-threaded code: `mdx2.scale` is 20–30x faster on large datasets and needs about half the memory (two Eiger 16M sweeps: 30 min → 1 min), and importing, peak finding, integration, corrections and merging are all faster, with less memory. Files are compressed with Blosc instead of gzip, so they are written and read several times faster.
+- **Good defaults, fewer options to remember.** Every command uses all available CPU cores (`--nproc N` limits it to N). `mdx2.scale` refines all four scaling models (what `--mca2020` used to do). `mdx2.merge` rejects outliers and splits the data into random half-datasets for CC<sub>1/2</sub>. So, for example, `mdx2.merge corrected.nxs --scale scales.nxs` now does what needed `--outlier 5 --split randomHalf --nproc -1` before.
+- **Better statistics for weak data.** Scaling and merging treat the counts as Poisson-distributed, which matters where voxels record only a few photons.
 
-- Feature: CLI tools have a `--logfile` option to explicitly set the path for logging (retaining the current default: `mdx2.<command>.log`)
-- Bugfix: `mdx2.import_data` creates valid virtual dataset paths when `data.nxs` was written outside the current working directory
+Data processed with 1.x: re-run the *mdx2* steps from `mdx2.import_geometry` on (scaling and merging need geometry and corrected files from 2.0, and say so if given older ones). Scripts written for 1.x: see the options marked *removed* in the CHANGELOG. 2.0 needs Python ≥ 3.11 and DIALS/dxtbx ≥ 3.28.1.
 
-### Version 1.0.4
-
-- Added `mdx2.report` to automatically generate and execute ipython notebook reports from the command-line. Available templates: `visualization`, `scaling_model`, and `map_statistics`. For example outputs, see: [examples/insulin-multi-crystal/reports](examples/insulin-multi-crystal/reports) and [examples/insulin-tutorial/reports](examples/insulin-tutorial/reports).
-
-### Version 1.0.3
-
-- Performance boost for `mdx2.import_data` using parallel read and write. The `data.nxs` file contains a virtual dataset linking to neXus files in a subdirectory (`datastore/` by default).
-- `mdx2.reintegrate` -- New command-line tool to create fine maps after scaling (single-sweep only: multi-crystal datasets not yet implemented)
-- Optional pre-scaling in `mdx2.scale` to correct anisotropic background
-- Improved handling of command-line arguments via `dataclass` attributes and `simple-parsing` package
-- Updated examples
-
-### Version 1.0.2
-
-- Rudimentary Bragg peak integration, in development
-- Support for non-reference space group settings
-- Bug fixes, including:
-  - Symmetry operators now rotate in the correct direction
-  - Gracefully skip missing or masked data chunks
+Release notes for each version, including changes not yet released (in `dev`): [CHANGELOG.md](CHANGELOG.md).
 
 ## Installation
 
@@ -62,6 +45,15 @@ Recommended: add packages for Bragg processing, jupyter notebooks, and nexus vis
 mamba install jupyterlab dials xia2 nexpy
 ```
 
+## Performance notes
+
+`mdx2.scale` runs its passes over the data on multiple threads (numba). Typical memory: about 150 bytes per observation (17 GB for 112M observations).
+
+- CPU cores: every command takes `--nproc N`, use at most N cores (default -1: all available CPUs, respecting the affinity mask and container quotas). On shared machines, choose fewer.
+- Threading layer: mdx2 uses numba's `workqueue` layer. Set `NUMBA_THREADING_LAYER` to override; numba's OpenMP layer gave wrong results on some multi-core Linux nodes, and mdx2 stops with an error if a parallel pass miscounts observations.
+- Transparent huge pages: on Linux machines where huge pages are allocated with direct compaction (`/sys/kernel/mm/transparent_hugepage/defrag` set to `madvise`) and most memory is page cache, large numpy allocations can stall. If loading and grouping are unexpectedly slow (see `--profile`), try `NUMPY_MADVISE_HUGEPAGE=0`; on one shared node this made the run 2x faster. Where plenty of memory is free, huge pages help, so leave it on.
+- To check a new machine: `pytest tests/test_scaling_engines.py`, and on real data `MDX2_TEST_HKL=corrected.nxs pytest -s tests/test_scaling_real_data.py`.
+
 ## Contributing
 
 Mdx2 is being developed in collaboration with [The Diffuse Project](https://diffuse.science), and the `dev` branch in the org's fork contains the latest changes: [prism-science/mdx2/tree/dev](https://github.com/prism-science/mdx2/tree/dev).
@@ -80,12 +72,23 @@ pip install -e ".[dev]"
 
 The last line installs mdx2 in editable mode, with optional development tools including pytest and ruff.
 
+CI runs the tests and ruff (pinned in the `dev` extra; notebooks are excluded). Before pushing:
+
+```bash
+ruff check . && ruff format --check .
+pytest -q
+```
+
 ## References
 
 Publications describing [ando-lab/mdx2](https://github.com/ando-lab/mdx2):
 
-- Meisburger SP & Ando N. Scaling and merging macromolecular diffuse scattering with *mdx2*. Acta Cryst. D**80**, 299-313. [DOI](https://doi.org/10.1107/S2059798324002705)
-- Meisburger SP & Ando N. Chapter Two - Processing macromolecular diffuse scattering data. In *Methods in Enzymology* Volume **688**, 43-86. [DOI](https://doi.org/10.1016/bs.mie.2023.06.010), [BioRxiv](https://www.biorxiv.org/content/10.1101/2023.06.04.543637v1)
+- Meisburger SP & Ando N. Scaling and merging macromolecular diffuse scattering with *mdx2*. Acta Cryst. D **80**, 299–313 (2024). [DOI](https://doi.org/10.1107/S2059798324002705)
+- Meisburger SP & Ando N. Chapter Two - Processing macromolecular diffuse scattering data. In *Methods in Enzymology* Volume **688**, 43–86 (2023). [DOI](https://doi.org/10.1016/bs.mie.2023.06.010), [BioRxiv](https://www.biorxiv.org/content/10.1101/2023.06.04.543637v1)
+
+Publications using *mdx2*:
+
+- Zielinski K, Meisburger SP, Lu K, Bassim V, Holton J, Fraser JS & Ando N. Iterating diffuse scattering protocols in parallel leads to reproducible, high-quality data from Mac1. *The Stacks* (2026). [DOI](https://doi.org/10.82153/hrpy-t681)
 
 *Mdx2* is based on algorithms and general philosophy of [ando-lab/mdx-lib](https://github.com/ando-lab/mdx-lib), described here:
 
