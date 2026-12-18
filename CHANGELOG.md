@@ -12,6 +12,10 @@ Dependencies.
 - CHESS Eiger data no longer need the dials-extensions format class to be read. Its header gives the rotation axis as (1, 0, 0), but the CHESS goniometer rotates the other way: pass `geometry.goniometer.axis=-1,0,0` to `dials.import` (which dials-extensions did automatically). `mdx2.import_data` is unaffected: it takes the geometry from the `.expt` file. For CHESS Eiger data recorded with detector firmware older than 2022.1.2, whose module size dials-extensions also corrects, the extension can still be installed.
 - xarray and matplotlib are now required (`pyproject.toml`; `env.yaml` already listed them). `mdx2.report` imports both, so a pip-only install could not run it.
 
+Examples.
+
+- Both examples regenerated with 2.0. Multi-crystal: the scripts use the new defaults (no `--nproc`, `--mca2020` or `--outlier 5 --split randomHalf`), `DATADIR` is an environment variable, `dials.import` takes a frame template and an explicit image range (in the tutorial too), a new `7-mdx2_report.sh` writes the reports, and the Figure 5 notebook uses `mdx2.report.visualization.extract_central_slice` instead of the removed `mdx2.map`. The figures stay close to the published ones; the README points to tag `v1.0.5` for the exact versions. Tutorial: Parts 5–7 rewritten around `mdx2.report` (scaling with the scale factor _b_ only, as in the book chapter; the merge's random half-datasets replace the manual split); the README cites the chapter, written for mdx2 0.3.1.
+
 xarray. Gridded objects convert to labelled xarray arrays for analysis and plotting:
 
 - `to_xarray()` on `GridData`, `MillerIndex` (Dataset of h, k, l on phi, iy, ix), `Corrections` (one variable per correction on iy, ix), `HKLGrid` (one variable per column on fractional h, k, l) and `ImageSeries` (counts as float32 with masked pixels NaN, `exposure_time` along phi; take a slice first, e.g. `image_series[:10, :, :].to_xarray()`, since it reads every frame it covers). xarray is imported only when these are called, so the command-line tools don't load it.

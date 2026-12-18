@@ -1,14 +1,14 @@
 #!/bin/bash
 set -e
 
-DATADIR="/fs/cbsuandofs1/storage/archive/data/xray/chess_f1_2017_06/insulin"
+DATADIR="${DATADIR:-/path/to/insulin}"  # folder with the extracted images (Zenodo 10515006)
 SUBS="1_1 1_2 1_3 1_4 1_5 1_6 1_7 1_8 1_9 2_1 2_2 2_3 2_4 2_5 2_6 2_7 2_8"
 mkdir -p dials
 cd dials
 for sub in $SUBS; do
     mkdir -p $sub
     cd $sub
-    dials.import "${DATADIR}/insulin_${sub}_*.cbf"
+    dials.import template="${DATADIR}/insulin_${sub}_####.cbf" image_range=1,500
     dials.generate_mask imported.expt untrusted.circle=1264,1242,50
     dials.apply_mask imported.expt input.mask=pixels.mask output.experiments=imported.expt
     dials.find_spots imported.expt
