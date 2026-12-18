@@ -12,7 +12,7 @@ license-files = ["LICEN[CS]E*"]
 authors = [
     { email = "spm82@cornell.edu", name = "Steve Meisburger" },
 ]
-requires-python = ">= 3.10"
+requires-python = ">= 3.11"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
@@ -20,20 +20,28 @@ classifiers = [
 dependencies = [
     "numpy",
     "pandas",
+    "xarray",  # to_xarray methods, mdx2.report
+    "matplotlib",  # mdx2.report
     "scipy",
-    "dxtbx", 
+    "dxtbx>=3.28.1",  # NXmx depends_on fix (cctbx/dxtbx#866): recent Eiger files, e.g. CHESS
+    "hdf5plugin",
+    "bitshuffle",
+    "numcodecs",
     "nexusformat",
     "joblib",
     "numexpr",
     "simple-parsing",
     "loguru",
     "papermill",
+    "numba",
+    "threadpoolctl",
+    "psutil",
 ]
 # dxtbx needs to be installed with conda
 
 [project.optional-dependencies]
 test = ["pytest>=6.0"]
-dev = ["ruff>=0.1.0", "pytest>=6.0"]
+dev = ["ruff==0.14.8", "pytest>=6.0"]  # ruff pinned: same version as the lint job in CI
 
 [project.urls]
 Homepage = "https://github.com/ando-lab/mdx2"
@@ -50,7 +58,6 @@ Issues = "https://github.com/ando-lab/mdx2/issues"
 "mdx2.integrate" = "mdx2.command_line.integrate:run"
 "mdx2.correct" = "mdx2.command_line.correct:run"
 "mdx2.merge" = "mdx2.command_line.merge:run"
-"mdx2.map" = "mdx2.command_line.map:run"
 "mdx2.scale" = "mdx2.command_line.scale:run"
 "mdx2.reintegrate" = "mdx2.command_line.reintegrate:run"
 "mdx2.report" = "mdx2.command_line.report:run"
@@ -69,6 +76,7 @@ mdx2 = ["**/_*.ipynb"]
 
 [tool.ruff]
 line-length = 120
+extend-exclude = ["*.ipynb"]  # notebooks (report templates, examples) are not linted or formatted
 indent-width = 4
 
 [tool.ruff.format]

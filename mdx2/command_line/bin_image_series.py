@@ -13,6 +13,7 @@ from simple_parsing import field
 from mdx2.command_line import log_parallel_backend, make_argument_parser, with_logging, with_parsing
 from mdx2.geometry import GridData
 from mdx2.io import loadobj, nxload, saveobj
+from mdx2.parallel import resolve_nproc
 from mdx2.utils import slice_sections
 
 
@@ -26,7 +27,7 @@ class Parameters:
     valid_range: Optional[Tuple[int, int]] = None  # minimum and maximum valid data values
     outfile: str = "binned.nxs"  # name of the output NeXus file
     logfile: str = "mdx2.bin_image_series.log"  # name of the log file
-    nproc: int = 1  # number of parallel processes (or 1 for sequential, -1 for all CPUs, -N for all but N+1)
+    nproc: int = -1  # use at most N CPU cores (-1: all available); one process per slab of frames
 
     def __post_init__(self):
         """Validate bins and valid_range parameters"""
@@ -35,6 +36,26 @@ class Parameters:
                 raise ValueError(f"bins[{i}] must be positive, got {bin_size}")
         if self.valid_range is not None and self.valid_range[0] >= self.valid_range[1]:
             raise ValueError(f"valid_range[0] must be < valid_range[1], got {self.valid_range}")
+
+
+def bin_slab(data, maskval, valid_range, mask, y_starts, x_starts):
+    """Mean of the valid pixels of a slab of frames in each (y, x) bin; NaN where a bin has none. Valid: not maskval,
+    within valid_range (inclusive) if given, and not set in mask (True = masked) if given. Bins start at y_starts /
+    x_starts. Integer data are summed in int64 and divided once, as np.ma.mean does, so the means are identical to
+    the masked-array version this replaces (a Python loop over bins; ~3x slower)."""
+    valid = data != maskval
+    if valid_range is not None:
+        valid &= (data >= valid_range[0]) & (data <= valid_range[1])
+    if mask is not None:
+        valid &= ~np.asarray(mask, dtype=bool)
+    acc = np.int64 if np.issubdtype(data.dtype, np.integer) else np.float64
+    sums = np.where(valid, data, 0).sum(axis=0, dtype=acc)
+    counts = valid.sum(axis=0, dtype=np.int64)
+    sums = np.add.reduceat(np.add.reduceat(sums, y_starts, axis=0), x_starts, axis=1)
+    counts = np.add.reduceat(np.add.reduceat(counts, y_starts, axis=0), x_starts, axis=1)
+    out = np.full(sums.shape, np.nan)
+    np.divide(sums, counts, out=out, where=counts > 0)
+    return out
 
 
 def run_bin_image_series(params):
@@ -54,6 +75,11 @@ def run_bin_image_series(params):
         logger.info("Loading mask...")
         # Use nxload directly instead of loadobj because loadobj fails for very large arrays
         nxs = nxload(maskfile)
+        if nxs.entry.mask.attrs.get("mdx2_class") == "PeakMask":
+            raise ValueError(
+                f"{maskfile} is a dynamic peak mask (peak model + pixel list), which bin_image_series does not support "
+                "(it needs the Miller-index grid); write a static mask with mdx2.mask_peaks --static"
+            )
         mask = nxs.entry.mask.signal  # nxfield
     else:
         mask = None
@@ -71,25 +97,16 @@ def run_bin_image_series(params):
     new_iy = np.array([image_series.iy[sl].mean() for sl in sl_1])
     new_ix = np.array([image_series.ix[sl].mean() for sl in sl_2])
 
-    def binslab(sl):
-        outslab = np.empty([len(sl_1), len(sl_2)], dtype=float)
-        tmp = image_series._as_np(image_series.data[sl, :, :])
-        tmp = np.ma.masked_equal(tmp, image_series._maskval, copy=False)
-        if valid_range is not None:
-            tmp = np.ma.masked_outside(tmp, valid_range[0], valid_range[1], copy=False)
-        if mask is not None:
-            msk = image_series._as_np(mask[sl, :, :])
-            tmp = np.ma.masked_where(msk, tmp, copy=False)
-        for ind_y, sl_y in enumerate(sl_1):  # not vectorized - could be slow?
-            for ind_x, sl_x in enumerate(sl_2):
-                val = tmp[:, sl_y, sl_x].mean()
-                if np.ma.is_masked(val):
-                    val = np.nan
-                outslab[ind_y, ind_x] = val
-        return outslab
+    y_starts = np.array([sl.start for sl in sl_1])
+    x_starts = np.array([sl.start for sl in sl_2])
 
-    logger.info("Binning {} image slabs (requested n_jobs: {})...", len(sl_0), nproc)
-    with Parallel(n_jobs=nproc, verbose=10) as parallel:
+    def binslab(sl):
+        data = image_series._as_np(image_series.data[sl, :, :])
+        msk = image_series._as_np(mask[sl, :, :]) if mask is not None else None
+        return bin_slab(data, image_series._maskval, valid_range, msk, y_starts, x_starts)
+
+    logger.info("Binning {} image slabs...", len(sl_0))
+    with Parallel(n_jobs=resolve_nproc(nproc, limit=len(sl_0)), verbose=10) as parallel:
         log_parallel_backend(parallel)
         new_data = np.stack(parallel(delayed(binslab)(sl) for sl in sl_0))
     logger.info("Binning computation completed")

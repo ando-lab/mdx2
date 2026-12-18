@@ -3,11 +3,15 @@ from copy import deepcopy
 
 import h5py
 import numpy as np
+
+os.environ.setdefault("BLOSC_NTHREADS", "1")  # Blosc filters single-threaded: mdx2 parallelizes over processes / chunks
+import hdf5plugin  # noqa: E402  (registers the Blosc, LZ4, Bitshuffle, ... HDF5 filters)
 import pandas as pd
 from nexusformat.nexus import NXdata, NXfield, NXgroup, NXreflections, NXvirtualfield
 
+from mdx2 import profiling
 from mdx2.dxtbx_machinery import Experiment
-from mdx2.io import nxload, saveobj
+from mdx2.io import array_field, nxload, saveobj
 
 
 class Peaks:
@@ -54,9 +58,9 @@ class Peaks:
     def to_nexus(self):
         return NXreflections(
             name="peaks",
-            observed_phi=self.phi,
-            observed_px_x=self.ix,
-            observed_px_y=self.iy,
+            observed_phi=array_field(self.phi, "observed_phi", column=True),
+            observed_px_x=array_field(self.ix, "observed_px_x", column=True),
+            observed_px_y=array_field(self.iy, "observed_px_y", column=True),
         )
 
     @staticmethod
@@ -153,14 +157,31 @@ class HKLTable:
         hkl = [(ind + o) / n for ind, o, n in zip(hklind, Ori, self.ndiv)]
         return tuple(hkl)
 
-    def unique(self):
-        ind, Origin = self.to_array_index()
-        sz = [np.max(j) + 1 for j in ind]
-        unique_index, index_map, counts = np.unique(
-            np.ravel_multi_index(ind, sz),
-            return_inverse=True,
-            return_counts=True,
-        )
+    def unique(self, max_table_ratio=4):
+        """Unique (h, k, l), the index of each row's group, and group counts (groups in order of the packed key).
+
+        Rows are grouped by the packed (H, K, L) key. When the key range is at most max_table_ratio x the number of
+        rows (table ~9 bytes per possible key), groups are numbered in linear time with a table over the key range
+        (mark keys present, cumulative sum); otherwise with np.unique (a sort). Both give the same result.
+        """
+        P = profiling.PROFILER
+        with P.step("to_array_index"):
+            ind, Origin = self.to_array_index()
+        with P.step("pack_keys"):
+            sz = [int(np.max(j)) + 1 for j in ind]
+            key = np.ravel_multi_index(ind, sz)
+        n_keys = int(np.prod(sz, dtype=np.int64))
+        if n_keys <= max_table_ratio * key.size:
+            with P.step("key_table", n_keys=n_keys):
+                present = np.zeros(n_keys, dtype=bool)
+                present[key] = True
+                unique_index = np.flatnonzero(present)
+                index_map = (np.cumsum(present, dtype=np.int64) - 1)[key]
+                counts = np.bincount(index_map, minlength=unique_index.size)
+        else:
+            with P.step("sort_unique", n_keys=n_keys):
+                unique_index, index_map, counts = np.unique(key, return_inverse=True, return_counts=True)
+                index_map = index_map.ravel()
         hkl = self.from_array_index(unique_index, sz, Ori=Origin)
         return hkl, index_map, counts
 
@@ -203,10 +224,8 @@ class HKLTable:
                     f"tabs[0].ndiv={ndiv}, tabs[{j}].ndiv={tabs[j].ndiv}"
                 )
 
-        # Find data keys common to all tables
-        data_keys = set(tabs[0]._data_keys)
-        for j in range(1, len(tabs)):
-            data_keys &= set(tabs[j]._data_keys)
+        # Data keys common to all tables, in the order of the first one
+        data_keys = [k for k in tabs[0]._data_keys if all(k in t._data_keys for t in tabs[1:])]
 
         def concat(key):
             return np.concatenate([tab.__dict__[key] for tab in tabs])
@@ -228,7 +247,11 @@ class HKLTable:
         return HKLTable(h, k, l, **data)
 
     def to_nexus(self):
-        return NXgroup(name="hkl_table", **self.__dict__)
+        fields = {
+            k: array_field(v, k, column=True) if isinstance(v, np.ndarray) else v for k, v in self.__dict__.items()
+        }
+        fields["ndiv"] = np.asarray(self.ndiv, dtype=np.int32)
+        return NXgroup(name="hkl_table", **fields)
 
     @staticmethod
     def from_nexus(nxgroup):
@@ -336,6 +359,13 @@ class HKLGrid:
     @property
     def ncols(self):
         return len(self._data)
+
+    def to_xarray(self):
+        """As an xarray.Dataset with a variable per column, on fractional (h, k, l) coordinates."""
+        import xarray as xr  # noqa: PLC0415 (only for to_xarray: the command-line tools import this module)
+
+        coords = dict(zip(self.axes_names, self.axes))
+        return xr.Dataset({k: (self.axes_names, v) for k, v in self._data.items()}, coords=coords)
 
     @property
     def shape(self):
@@ -466,6 +496,23 @@ class HKLGrid:
         return f"HKLGrid with shape:{self.shape}, ori:{self.ori}, ndiv:{self.ndiv}, keys:{tuple(self._data.keys())}"
 
 
+# Datastore compression (mdx2.import_data). The datastore is disposable (regenerated from the images), so read and
+# write speed come first: Blosc LZ4 + bitshuffle reads ~2-3x faster than gzip-1 + shuffle on Intel and AMD (Eiger 16M
+# datastore, Xeon, one thread: 283 -> 92 ms per chunk), writes ~4x faster, and is slightly smaller (benchmarks:
+# mdx3_project reint_opt/CODECS.md and IMPORT.md).
+# shuffle=False: Blosc bitshuffles internally; nexusformat otherwise adds HDF5's byte-shuffle filter to large fields,
+# an extra pass on every read and write (mdx2 1.1 dev datastores before this fix have it; they read correctly).
+DATASTORE_COMPRESSION = {
+    "blosc-lz4": dict(
+        compression=hdf5plugin.Blosc(cname="lz4", clevel=5, shuffle=hdf5plugin.Blosc.BITSHUFFLE), shuffle=False
+    ),
+    "blosc-zstd": dict(
+        compression=hdf5plugin.Blosc(cname="zstd", clevel=1, shuffle=hdf5plugin.Blosc.BITSHUFFLE), shuffle=False
+    ),
+    "gzip": dict(compression="gzip", compression_opts=1, shuffle=True),  # mdx2 <= 1.0.5
+}
+
+
 class ImageSeries:
     """Image stack resulting from single sweep of data"""
 
@@ -482,11 +529,18 @@ class ImageSeries:
         return (self.phi.size, self.iy.size, self.ix.size)
 
     def __getitem__(self, sl):
+        sub = self.data[sl]
+        data = self._as_np(sub)  # force a read and set to numpy array
+        if isinstance(sub, NXfield):
+            # the temporary NXfield and its attribute dict reference each other: drop its reference to the data, so
+            # the array is freed with this ImageSeries rather than at the next cyclic garbage collection (otherwise
+            # each chunk read stays in memory for a while: GBs per worker for large detectors)
+            sub._value = None
         return ImageSeries(
             self.phi[sl[0]],
             self.iy[sl[1]],
             self.ix[sl[2]],
-            self._as_np(self.data[sl]),  # force a read and set to numpy array
+            data,
             self.exposure_times[sl[0]],
         )
 
@@ -500,6 +554,21 @@ class ImageSeries:
     @property
     def data_masked(self):
         return np.ma.masked_equal(self._as_np(self.data), self._maskval, copy=False)
+
+    def to_xarray(self):
+        """As an xarray.DataArray of counts (float32, masked pixels NaN) on (phi, iy, ix), with exposure_time along
+        phi. This reads every frame into memory: take a slice first, e.g. image_series[:10, :, :].to_xarray()."""
+        import xarray as xr  # noqa: PLC0415 (only for to_xarray: the command-line tools import this module)
+
+        data = self._as_np(self.data)
+        counts = data.astype(np.float32)
+        counts[data == self._maskval] = np.nan
+        return xr.DataArray(
+            counts,
+            dims=("phi", "iy", "ix"),
+            coords={"phi": self.phi, "iy": self.iy, "ix": self.ix, "exposure_time": ("phi", self.exposure_times)},
+            name="counts",
+        )
 
     @property
     def virtual_source_files(self):
@@ -631,8 +700,11 @@ class ImageSeries:
             yield new_image_series
 
     @staticmethod
-    def from_expt(exptfile):
-        data_opts = {"dtype": np.int32, "compression": "gzip", "compression_opts": 1, "shuffle": True}
+    def from_expt(exptfile, compression="blosc-lz4"):
+        """compression: a key of DATASTORE_COMPRESSION"""
+        if compression not in DATASTORE_COMPRESSION:
+            raise ValueError(f"unknown compression {compression!r} (use one of {', '.join(DATASTORE_COMPRESSION)})")
+        data_opts = {"dtype": np.int32, **DATASTORE_COMPRESSION[compression]}
         expt = Experiment.from_file(exptfile)
         phi, iy, ix = expt.scan_axes
         shape = (phi.size, iy.size, ix.size)
@@ -710,7 +782,9 @@ class ImageSeries:
             # some kind of bug that I don't have time to track down right now.
             saveobj(self, filename, name=name, **kwargs)
 
-            with h5py.File(filename, "r+", libver="latest") as f:
+            # lower bound 1.10 (the first with virtual datasets), not "latest": with HDF5 >= 2.0, a 2.0 lower bound
+            # encodes the VDS mappings in a format (global heap block version 1) that HDF5 1.x cannot read
+            with h5py.File(filename, "r+", libver=("v110", "latest")) as f:
                 del f[data_path]
                 f.create_virtual_dataset(data_path, layout, fillvalue=self._maskval)
 
@@ -733,24 +807,33 @@ class ImageSeries:
         return ImageSeries.from_nexus(nxs)
 
     def index(self, miller_index, mask=None):
-        mi = miller_index.regrid(self.phi, self.iy, self.ix)
-        phi, iy, ix = np.meshgrid(self.phi, self.iy, self.ix, indexing="ij")
-        # HACK to get this the right shape...
-        exposure_times = np.tile(self.exposure_times, (self.iy.size, self.ix.size, 1))
-        exposure_times = np.moveaxis(exposure_times, 2, 0)
-        msk = self.data != self._maskval
-        if mask is not None:
-            msk = msk & ~mask  # mask is true when pixels are excluded
-        return HKLTable(
-            mi.h[msk],
-            mi.k[msk],
-            mi.l[msk],
-            phi=phi[msk],
-            iy=iy[msk],
-            ix=ix[msk],
-            counts=self.data[msk],
-            seconds=exposure_times[msk],
-        )
+        """Table of unmasked pixels with their Miller indices. mask: boolean array (True = excluded) or a function of
+        the regridded Miller indices returning one (dynamic masks, see mdx2.geometry.PeakMask.for_chunk)."""
+        P = profiling.PROFILER
+        with P.step("regrid"):
+            mi = miller_index.regrid(self.phi, self.iy, self.ix)
+        if callable(mask):
+            with P.step("mask"):
+                mask = mask(mi)
+        with P.step("select"):
+            phi, iy, ix = np.meshgrid(self.phi, self.iy, self.ix, indexing="ij")
+            # HACK to get this the right shape...
+            exposure_times = np.tile(self.exposure_times, (self.iy.size, self.ix.size, 1))
+            exposure_times = np.moveaxis(exposure_times, 2, 0)
+            msk = self.data != self._maskval
+            if mask is not None:
+                msk = msk & ~mask  # mask is true when pixels are excluded
+            tab = HKLTable(
+                mi.h[msk],
+                mi.k[msk],
+                mi.l[msk],
+                phi=phi[msk],
+                iy=iy[msk],
+                ix=ix[msk],
+                counts=self.data[msk],
+                seconds=exposure_times[msk],
+            )
+        return tab
 
 
 # SOME UTILITY FUNCTIONS USED ABOVE
